@@ -1,0 +1,437 @@
+"use strict";
+const { Router } = require("express");
+const { createHash, randomBytes } = require("node:crypto");
+const { Prisma } = require("@prisma/client");
+const prisma = require("../config/prisma");
+const bcrypt = require("bcryptjs");
+const { config } = require("../config/env");
+const { sendManagerNotice } = require("../services/managerEmail");
+const { authenticate } = require("../middleware/auth");
+
+const router = Router();
+const modules = ["Fuel", "LPG", "Car Wash", "Auto Services", "Water", "Inventory"];
+const fuelTypes = ["Diesel", "Petrol", "Kerosene"];
+const stationFields = { id: true, name: true, city: true };
+
+function requireCondition(condition, message, status = 422) {
+  if (!condition) throw Object.assign(new Error(message), { status });
+}
+
+function text(value, label, max = 120) {
+  requireCondition(typeof value === "string" && value.trim().length > 0 && value.trim().length <= max,
+    `${label} is required (maximum ${max} characters).`);
+  return value.trim();
+}
+
+function scaled(value, digits, label, limit = 1000000000) {
+  const raw = typeof value === "number" || typeof value === "string" ? String(value) : "";
+  const pattern = digits ? new RegExp(`^\\d+(?:\\.\\d{1,${digits}})?$`) : /^\d+$/;
+  const result = Math.round(Number(raw) * 10 ** digits);
+  requireCondition(pattern.test(raw) && result <= limit, `Enter a valid ${label}.`);
+  return result;
+}
+
+function amount(value, label) {
+  return scaled(value, 2, label);
+}
+
+function dayStart(value) {
+  const date = new Date(`${value}T00:00:00+03:00`);
+  requireCondition(typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value) &&
+    Number.isFinite(+date) && new Date(+date + 10800000).toISOString().slice(0, 10) === value,
+  "Enter a valid report date.");
+  return date;
+}
+
+function send(res, data, status = 200) {
+  res.status(status).json({ success: true, data });
+}
+
+router.use(authenticate, async (req, res, next) => {
+  const user = await prisma.user.findUnique({
+    where: { id: req.user.sub },
+    select: { id: true, status: true, activeRole: true, homeLocation: true },
+  });
+  requireCondition(user?.status === "Active", "This account is unavailable.", 403);
+  const admin = user.activeRole === "Admin";
+  requireCondition(admin || (user.activeRole === "Manager" && user.homeLocation),
+    "Station access is restricted to administrators and assigned station managers.", 403);
+  if (req.method === "POST") {
+    requireCondition(req.body && typeof req.body === "object" && !Array.isArray(req.body),
+      "Send the form as a JSON object.");
+  }
+  req.operator = user;
+  req.admin = admin;
+  req.stationScope = admin ? {} : { id: user.homeLocation };
+  next();
+});
+
+router.get("/stations", async (req, res) => {
+  const stations = await prisma.station.findMany({
+    where: req.stationScope, select: stationFields, orderBy: { name: "asc" },
+  });
+  const stationManagers = req.admin ? await prisma.user.findMany({
+    where: { homeLocation: { in: stations.map(station => station.id) }, activeRole: "Manager" },
+    select: { id: true, name: true, email: true, status: true, homeLocation: true },
+    orderBy: { name: "asc" },
+  }) : [];
+  send(res, { stations, stationManagers, admin: req.admin });
+});
+
+router.post("/stations", async (req, res) => {
+  requireCondition(req.admin, "Only an administrator can register a station.", 403);
+  const name = text(req.body.name, "Station name");
+  const city = req.body.city ? text(req.body.city, "Town") : null;
+  send(res, await prisma.station.create({
+    data: { name, city }, select: stationFields,
+  }), 201);
+});
+
+router.use("/stations/:stationId", async (req, res, next) => {
+  const station = await prisma.station.findFirst({
+    where: { AND: [req.stationScope, { id: req.params.stationId }] },
+    select: stationFields,
+  });
+  requireCondition(station, "Station not found.", 404);
+  req.station = station;
+  next();
+});
+
+// Every operational write locks its station row before checking or updating state.
+// This serializes shift/clock handovers and inventory changes within a station.
+async function stationWrite(req, work) {
+  return prisma.$transaction(async tx => {
+    const stations = await tx.$queryRaw`SELECT id FROM Station WHERE id = ${req.station.id} FOR UPDATE`;
+    requireCondition(stations.length, "This station is unavailable.", 409);
+    return work(tx, req.station.id);
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted });
+}
+
+router.post("/stations/:stationId/managers", async (req, res) => {
+  requireCondition(req.admin, "Only an administrator can invite a station manager.", 403);
+  const name = text(req.body.name, "Manager name");
+  const email = text(req.body.email, "Email", 190).toLowerCase();
+  requireCondition(/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email), "Enter a valid email address.");
+  const token = randomBytes(32).toString("hex");
+  await stationWrite(req, async (tx, stationId) => {
+    const existing = await tx.user.findUnique({ where: { email } });
+    const invite = { inviteToken: createHash("sha256").update(token).digest("hex"), inviteTokenExpiry: new Date(Date.now() + 48 * 3600000) };
+    if (existing) {
+      requireCondition(existing.status === "Pending" && existing.homeLocation === stationId &&
+        existing.activeRole === "Manager",
+      "This email is already assigned to another station or an active user.", 409);
+      await tx.user.update({ where: { id: existing.id }, data: { name, ...invite } });
+      return;
+    }
+    await tx.user.create({
+      data: { name, email, status: "Pending", activeRole: "Manager", homeLocation: stationId, ...invite },
+    });
+  });
+  send(res, { token }, 201);
+});
+
+async function managerPassword(value) {
+  requireCondition(typeof value === "string" && value.length >= 12 && Buffer.byteLength(value) <= 72,
+    "Enter a password with at least 12 characters and at most 72 bytes.");
+  return bcrypt.hash(value, config.bcryptRounds);
+}
+
+router.post("/stations/:stationId/managers/create", async (req, res) => {
+  requireCondition(req.admin, "Only an administrator can create a station manager.", 403);
+  const name = text(req.body.name, "Manager name");
+  const email = text(req.body.email, "Email", 190).toLowerCase();
+  requireCondition(/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email), "Enter a valid email address.");
+  const password = await managerPassword(req.body.password);
+  const manager = await stationWrite(req, (tx, stationId) => tx.user.create({
+    data: { name, email, password, activeRole: "Manager", homeLocation: stationId },
+    select: { id: true, name: true, email: true },
+  }));
+  send(res, { manager, emailStatus: await sendManagerNotice(manager, false) }, 201);
+});
+
+router.post("/stations/:stationId/managers/:managerId/password", async (req, res) => {
+  requireCondition(req.admin, "Only an administrator can reset a manager password.", 403);
+  const password = await managerPassword(req.body.password);
+  const manager = await stationWrite(req, async (tx, stationId) => {
+    const target = await tx.user.findFirst({
+      where: { id: req.params.managerId, homeLocation: stationId, activeRole: "Manager" },
+      select: { id: true, email: true, name: true },
+    });
+    requireCondition(target, "Manager not found in this station.", 404);
+    await tx.user.update({
+      where: { id: target.id },
+      data: { password, passwordVersion: { increment: 1 }, status: "Active",
+        inviteToken: null, inviteTokenExpiry: null, pinHash: null, loginAttempts: 0, lockedUntil: null },
+    });
+    await tx.refreshToken.updateMany({ where: { userId: target.id }, data: { revoked: true } });
+    await tx.auditLog.create({ data: { userId: req.operator.id, action: "auth.manager.password.reset",
+      subject: target.id, detail: "Administrator reset a station manager password." } });
+    return target;
+  });
+  send(res, { emailStatus: await sendManagerNotice(manager, true) });
+});
+
+const employeeFields = {
+  id: true, name: true,
+};
+
+async function findEmployee(tx, stationId, id) {
+  const employee = await tx.employee.findFirst({
+    where: { id: text(id, "Staff member"), stationId }, select: employeeFields,
+  });
+  requireCondition(employee, "Select a staff member from this station.", 404);
+  return employee;
+}
+
+router.get("/stations/:stationId/workspace", async (req, res) => {
+  const stationId = req.station.id;
+  const [pumps, employees, shifts, clocks, stock] = await Promise.all([
+    prisma.stationPump.findMany({ where: { stationId }, orderBy: { name: "asc" } }),
+    prisma.employee.findMany({ where: { stationId }, select: { ...employeeFields, assignments: { select: { pumpId: true } } } }),
+    prisma.stationFuelShift.findMany({
+      where: { stationId, reconciledAt: null }, orderBy: { openedAt: "asc" },
+      include: { closeouts: { orderBy: [{ recordedAt: "desc" }, { id: "desc" }] } },
+    }),
+    prisma.stationClock.findMany({ where: { stationId, clockOut: null } }),
+    prisma.stationStock.findMany({ where: { stationId }, orderBy: { name: "asc" } }),
+  ]);
+  send(res, { pumps, staff: employees.map(employee => ({ id: employee.id, name: employee.name, pumpIds: employee.assignments.map(row => row.pumpId) })),
+    shifts, clocks, stock });
+});
+
+router.post("/stations/:stationId/pumps", async (req, res) => {
+  const name = text(req.body.name, "Pump name");
+  const { fuelType } = req.body;
+  requireCondition(fuelTypes.includes(fuelType), "Choose a fuel type.");
+  send(res, await stationWrite(req, (tx, stationId) =>
+    tx.stationPump.create({ data: { stationId, name, fuelType } })), 201);
+});
+
+router.post("/stations/:stationId/staff", async (req, res) => {
+  const name = text(req.body.name, "Staff name");
+  send(res, await stationWrite(req, (tx, stationId) => tx.employee.create({
+    data: { stationId, name },
+    select: { id: true, name: true },
+  })), 201);
+});
+
+router.post("/stations/:stationId/staff/:employeeId/pumps", async (req, res) => {
+  const { pumpIds } = req.body;
+  requireCondition(Array.isArray(pumpIds) && pumpIds.every(id => typeof id === "string"), "Select pumps from this station.");
+  const ids = [...new Set(pumpIds)];
+  await stationWrite(req, async (tx, stationId) => {
+    const employee = await findEmployee(tx, stationId, req.params.employeeId);
+    const count = await tx.stationPump.count({ where: { stationId, id: { in: ids } } });
+    requireCondition(count === ids.length, "Select pumps from this station.");
+    await tx.staffPumpAssignment.deleteMany({ where: { employeeId: employee.id } });
+    if (ids.length) await tx.staffPumpAssignment.createMany({
+      data: ids.map(pumpId => ({ pumpId, employeeId: employee.id })),
+    });
+  });
+  send(res, { pumpIds: ids });
+});
+
+router.post("/stations/:stationId/clock", async (req, res) => {
+  const { employeeId, action } = req.body;
+  requireCondition(["in", "out"].includes(action), "Choose clock in or clock out.");
+  const clock = await stationWrite(req, async (tx, stationId) => {
+    const employee = await findEmployee(tx, stationId, employeeId);
+    const active = await tx.stationClock.findFirst({ where: { stationId, employeeId, clockOut: null } });
+    if (action === "in") {
+      requireCondition(!active, "This staff member is already clocked in.", 409);
+      return tx.stationClock.create({ data: { stationId, employeeId, staffName: employee.name } });
+    }
+    requireCondition(active, "This staff member is already clocked out.", 409);
+    const openShift = await tx.stationFuelShift.findFirst({ where: { stationId, employeeId, endedAt: null }, select: { id: true } });
+    requireCondition(!openShift, "End this staff member’s fuel shift to clock them out.", 409);
+    return tx.stationClock.update({ where: { id: active.id }, data: { clockOut: new Date() } });
+  });
+  send(res, clock);
+});
+
+router.post("/stations/:stationId/shifts", async (req, res) => {
+  const { employeeId, pumpId, plannedEnd } = req.body;
+  const price = amount(req.body.price, "price per litre (KES)");
+  requireCondition(price > 0, "Price per litre must be greater than zero.");
+  const end = plannedEnd ? new Date(plannedEnd) : null;
+  requireCondition(!end || (Number.isFinite(+end) && end > new Date()), "Planned end must be in the future.");
+  const shift = await stationWrite(req, async (tx, stationId) => {
+    const pump = await tx.stationPump.findFirst({ where: { id: text(pumpId, "Pump"), stationId } });
+    requireCondition(pump, "Select a pump from this station.", 404);
+    const employee = await findEmployee(tx, stationId, employeeId);
+    const pending = await tx.stationFuelShift.findFirst({
+      where: { stationId, endedAt: { not: null }, reconciledAt: null },
+    });
+    requireCondition(!pending, `Resolve the variance on ${pending?.pumpName || "the previous shift"} before opening a new shift.`, 409);
+    const busy = await tx.stationFuelShift.findFirst({
+      where: { stationId, endedAt: null, pumpId },
+    });
+    requireCondition(!busy, "This pump already has an open shift.", 409);
+    const assignments = await tx.staffPumpAssignment.findMany({
+      where: { employeeId }, select: { pumpId: true },
+    });
+    requireCondition(!assignments.length || assignments.some(row => row.pumpId === pumpId),
+      "This pump is outside the staff member’s assigned pumps.", 409);
+    const openedAt = new Date();
+    const name = employee.name;
+    const opened = await tx.stationFuelShift.create({
+      data: { stationId, pumpId, employeeId, staffName: name, pumpName: pump.name, fuelType: pump.fuelType,
+        price, openedAt, plannedEnd: end, openedBy: req.operator.id },
+    });
+    const clock = await tx.stationClock.findFirst({ where: { stationId, employeeId, clockOut: null } });
+    if (clock) {
+      await tx.stationClock.update({ where: { id: clock.id }, data: { fuelShiftId: opened.id } });
+    } else {
+      await tx.stationClock.create({
+        data: { stationId, employeeId, staffName: name, clockIn: openedAt, fuelShiftId: opened.id },
+      });
+    }
+    return opened;
+  });
+  send(res, shift, 201);
+});
+
+router.post("/stations/:stationId/shifts/:shiftId/close", async (req, res) => {
+  const millilitres = scaled(req.body.litres, 3, "litres dispensed", 100000000);
+  const cash = amount(req.body.cash, "cash amount");
+  const mpesa = amount(req.body.mpesa, "M-Pesa amount");
+  const shift = await stationWrite(req, async (tx, stationId) => {
+    const current = await tx.stationFuelShift.findFirst({ where: { id: req.params.shiftId, stationId } });
+    requireCondition(current, "Shift not found.", 404);
+    requireCondition(!current.reconciledAt, "This shift has already been reconciled.", 409);
+    const expected = Math.round(millilitres * current.price / 1000);
+    requireCondition(expected <= 1000000000, "Expected sales exceed the supported amount.");
+    const now = new Date();
+    const note = current.endedAt ? text(req.body.note, "Reason for correction", 300) : null;
+    const saved = await tx.stationFuelShift.update({
+      where: { id: current.id },
+      data: { endedAt: current.endedAt || now, millilitres, expected, cash, mpesa,
+        reconciledAt: expected === cash + mpesa ? now : null },
+    });
+    await tx.stationFuelCloseout.create({
+      data: { shiftId: current.id, recordedAt: now, recordedBy: req.operator.id,
+        millilitres, expected, cash, mpesa, note },
+    });
+    if (!current.endedAt) {
+      const remaining = await tx.stationFuelShift.findFirst({
+        where: { stationId, employeeId: current.employeeId, endedAt: null },
+        orderBy: { openedAt: "asc" }, select: { id: true },
+      });
+      await tx.stationClock.updateMany({
+        where: { stationId, employeeId: current.employeeId, clockOut: null },
+        data: remaining ? { fuelShiftId: remaining.id } : { clockOut: now },
+      });
+    }
+    return saved;
+  });
+  send(res, shift);
+});
+
+router.post("/stations/:stationId/stock", async (req, res) => {
+  const { module } = req.body;
+  requireCondition(modules.includes(module) && module !== "Fuel", "Choose a stock module.");
+  const name = text(req.body.name, "Item name");
+  const unit = text(req.body.unit, "Stock unit", 30);
+  send(res, await stationWrite(req, (tx, stationId) =>
+    tx.stationStock.create({ data: { stationId, module, name, unit } })), 201);
+});
+
+router.post("/stations/:stationId/transactions", async (req, res) => {
+  const { module, kind, stockId } = req.body;
+  requireCondition(modules.includes(module), "Choose a station module.");
+  requireCondition(["sale", "expense", "stock_in", "stock_out"].includes(kind), "Choose a transaction type.");
+  requireCondition(kind !== "sale" || module !== "Fuel", "Record fuel sales by closing the fuel shift.");
+  const isStockMovement = kind === "stock_in" || kind === "stock_out";
+  const cash = kind === "sale" ? amount(req.body.cash, "cash amount") : 0;
+  const mpesa = kind === "sale" ? amount(req.body.mpesa, "M-Pesa amount") : 0;
+  const expense = kind === "expense" ? amount(req.body.expense, "expense amount") : 0;
+  requireCondition(kind !== "sale" || cash + mpesa > 0, "Enter a payment amount.");
+  requireCondition(kind !== "expense" || expense > 0, "Enter an expense amount greater than zero.");
+  const transaction = await stationWrite(req, async (tx, stationId) => {
+    const stockModule = ["Water", "LPG", "Inventory"].includes(module);
+    requireCondition(!isStockMovement || module !== "Fuel", "Stock movements require a stock module.");
+    const needsStock = isStockMovement || (kind === "sale" && stockModule);
+    const stock = needsStock ? await tx.stationStock.findFirst({
+      where: { id: text(stockId, "Stock item"), stationId, module },
+    }) : null;
+    requireCondition(!needsStock || stock, "Select a stock item from this module.", 404);
+    const quantity = stock ? scaled(req.body.quantity, 0, "whole stock quantity") : null;
+    if (stock) {
+      requireCondition(quantity > 0, "Quantity must be greater than zero.");
+      const balance = kind === "stock_in" ? stock.quantity + quantity : stock.quantity - quantity;
+      requireCondition(balance >= 0 && balance <= 1000000000, "This movement would leave an invalid stock balance.", 409);
+      await tx.stationStock.update({ where: { id: stock.id }, data: { quantity: balance } });
+    }
+    return tx.stationTransaction.create({
+      data: { stationId, module, kind, stockId: stock?.id, quantity,
+        description: stock ? `${stock.name} (${stock.unit})` : text(req.body.description, "Description"),
+        cash, mpesa, expense, recordedBy: req.operator.id },
+    });
+  });
+  send(res, transaction, 201);
+});
+
+router.get("/stations/:stationId/transactions", async (req, res) => {
+  const { module, kind, from, to, q, page = "1", size = "20" } = req.query;
+  requireCondition(modules.includes(module), "Choose a station module.");
+  const groups = { sales: ["sale"], movements: ["stock_in", "stock_out", "sale"], sold: ["sale"], stock_in: ["stock_in"], stock_out: ["stock_out"] };
+  requireCondition(typeof kind === "string" && Object.hasOwn(groups, kind), "Choose a transaction type.");
+  requireCondition(typeof page === "string" && /^[1-9]\d{0,6}$/.test(page) &&
+    ["10", "20", "50"].includes(size), "Choose a valid page.");
+  requireCondition(q === undefined || (typeof q === "string" && q.length <= 120), "Search must be at most 120 characters.");
+  const start = from ? dayStart(from) : undefined;
+  const end = to ? new Date(+dayStart(to) + 86400000) : undefined;
+  requireCondition(!start || !end || start < end, "End date must be on or after the start date.");
+  const query = {
+    stationId: req.station.id, module, kind: { in: groups[kind] },
+    ...(["movements", "sold"].includes(kind) ? { stockId: { not: null } } : {}),
+    ...(q?.trim() ? { description: { contains: q.trim() } } : {}),
+    ...(start || end ? { recordedAt: { gte: start, lt: end } } : {}),
+  };
+  const [rows, total] = await prisma.$transaction([
+    prisma.stationTransaction.findMany({ where: query, orderBy: [{ recordedAt: "desc" }, { id: "desc" }],
+      skip: (Number(page) - 1) * Number(size), take: Number(size) }),
+    prisma.stationTransaction.count({ where: query }),
+  ]);
+  send(res, { rows, total });
+});
+
+router.get("/stations/:stationId/report", async (req, res) => {
+  const stationId = req.station.id;
+  const { from, to, type, employeeId, shiftId, module } = req.query;
+  requireCondition(["daily", "monthly", "custom", "staff", "shift", "finance", "module"].includes(type),
+    "Choose a report type.");
+  requireCondition(!module || modules.includes(module), "Choose a station module.");
+  if (type === "shift" && shiftId) {
+    const shift = await prisma.stationFuelShift.findFirst({
+      where: { id: text(shiftId, "Shift"), stationId },
+      include: { closeouts: { orderBy: [{ recordedAt: "asc" }, { id: "asc" }] } },
+    });
+    requireCondition(shift, "Shift not found.", 404);
+    return send(res, { shifts: [shift], clocks: [], transactions: [] });
+  }
+  const start = from ? dayStart(from) : undefined;
+  const end = to ? new Date(+dayStart(to) + 86400000) : undefined;
+  requireCondition(!start || !end || start < end, "End date must be on or after the start date.");
+  const period = start || end ? { gte: start, lt: end } : undefined;
+  const staff = type === "staff" && employeeId ? { employeeId: text(employeeId, "Staff member") } : {};
+  const [shifts, clocks, transactions] = await Promise.all([
+    module && module !== "Fuel" ? [] : prisma.stationFuelShift.findMany({
+      where: type === "finance" ? { stationId, reconciledAt: { not: null, ...period } }
+        : { stationId, ...staff, ...(period ? { OR: [{ endedAt: period }, { endedAt: null, openedAt: period }] } : {}) },
+      orderBy: { openedAt: "desc" },
+    }),
+    type === "staff" ? prisma.stationClock.findMany({
+      where: { stationId, ...staff, ...(end ? { clockIn: { lt: end } } : {}), ...(start ? { OR: [{ clockOut: null }, { clockOut: { gt: start } }] } : {}) },
+      orderBy: { clockIn: "desc" },
+    }) : [],
+    ["staff", "shift"].includes(type) ? [] : prisma.stationTransaction.findMany({
+      where: { stationId, recordedAt: period, ...(module ? { module } : {}),
+        ...(type === "finance" ? { kind: { in: ["sale", "expense"] } } : {}) },
+      orderBy: { recordedAt: "desc" },
+    }),
+  ]);
+  send(res, { shifts, clocks, transactions });
+});
+
+module.exports = router;

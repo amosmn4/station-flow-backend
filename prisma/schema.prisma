@@ -1,0 +1,224 @@
+generator client {
+  provider   = "prisma-client-js"
+  engineType = "library"
+}
+
+datasource db {
+  provider = "mysql"
+  url      = env("DATABASE_URL")
+}
+
+enum UserRole {
+  Admin
+  Manager
+}
+
+enum UserStatus {
+  Active
+  Pending
+}
+
+model Station {
+  id           String               @id @default(cuid())
+  name         String
+  city         String?
+  createdAt    DateTime             @default(now())
+  managers     User[]
+  staff        Employee[]
+  pumps        StationPump[]
+  shifts       StationFuelShift[]
+  clocks       StationClock[]
+  stock        StationStock[]
+  transactions StationTransaction[]
+}
+
+model User {
+  passwordVersion   Int                   @default(0)
+  id                String                @id @default(cuid())
+  name              String
+  email             String                @unique @db.VarChar(190)
+  password          String                @default("")
+  activeRole        UserRole
+  homeLocation      String?
+  station           Station?              @relation(fields: [homeLocation], references: [id], onDelete: Restrict)
+  status            UserStatus            @default(Active)
+  inviteToken       String?               @unique @db.VarChar(64)
+  inviteTokenExpiry DateTime?
+  pinHash           String?
+  loginAttempts     Int                   @default(0)
+  lockedUntil       DateTime?
+  lastLogin         DateTime?
+  refreshTokens     RefreshToken[]
+  auditLogs         AuditLog[]
+  openedShifts      StationFuelShift[]
+  closeouts         StationFuelCloseout[]
+  transactions      StationTransaction[]
+
+  @@index([homeLocation])
+}
+
+model Employee {
+  assignments StaffPumpAssignment[]
+  id          String                @id @default(cuid())
+  name        String
+  stationId   String
+  station     Station               @relation(fields: [stationId], references: [id])
+  shifts      StationFuelShift[]
+  clocks      StationClock[]
+
+  @@index([stationId])
+}
+
+model RefreshToken {
+  id               String    @id @default(cuid())
+  userId           String
+  tokenHash        String    @unique
+  expiresAt        DateTime
+  revoked          Boolean   @default(false)
+  rotatedAt        DateTime? // set instead of `revoked` when superseded by rotation — lets a short
+  // grace window absorb legitimate concurrent-request races without
+  // treating them as token theft (see REFRESH_REUSE_GRACE_MS)
+  sessionCreatedAt DateTime  @default(now()) // carried forward through every rotation — marks when
+  // this login session originally began, for an absolute cap
+  ipAddress        String?
+  userAgent        String?   @db.Text
+  createdAt        DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([expiresAt]) // sweep expired tokens
+}
+
+model AuditLog {
+  id        String   @id @default(cuid())
+  userId    String
+  action    String
+  subject   String
+  detail    String   @db.Text
+  ipAddress String?
+  userAgent String?  @db.Text
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id])
+
+  @@index([createdAt]) // time-range queries and compliance reports
+}
+
+// Simplified station operations. Monetary values are stored in cents (KES).
+model StationPump {
+  assignments StaffPumpAssignment[]
+  station     Station               @relation(fields: [stationId], references: [id])
+  shifts      StationFuelShift[]
+  id          String                @id @default(cuid())
+  stationId   String
+  name        String
+  fuelType    String
+
+  @@unique([stationId, name])
+}
+
+model StationFuelShift {
+  station      Station               @relation(fields: [stationId], references: [id])
+  pump         StationPump           @relation(fields: [pumpId], references: [id])
+  employee     Employee              @relation(fields: [employeeId], references: [id])
+  operator     User                  @relation(fields: [openedBy], references: [id])
+  clocks       StationClock[]
+  id           String                @id @default(cuid())
+  stationId    String
+  pumpId       String
+  employeeId   String
+  pumpName     String
+  fuelType     String
+  staffName    String
+  price        Int
+  openedAt     DateTime              @default(now())
+  plannedEnd   DateTime?
+  endedAt      DateTime?
+  reconciledAt DateTime?
+  millilitres  Int?
+  expected     Int?
+  cash         Int?
+  mpesa        Int?
+  openedBy     String
+  closeouts    StationFuelCloseout[]
+
+  @@index([stationId, reconciledAt])
+  @@index([stationId, openedAt])
+}
+
+model StationFuelCloseout {
+  operator    User     @relation(fields: [recordedBy], references: [id])
+  id          String   @id @default(cuid())
+  shiftId     String
+  recordedAt  DateTime @default(now())
+  recordedBy  String
+  millilitres Int
+  expected    Int
+  cash        Int
+  mpesa       Int
+  note        String?  @db.VarChar(300)
+
+  shift StationFuelShift @relation(fields: [shiftId], references: [id])
+
+  @@index([shiftId, recordedAt])
+}
+
+model StationClock {
+  station     Station           @relation(fields: [stationId], references: [id])
+  employee    Employee          @relation(fields: [employeeId], references: [id])
+  shift       StationFuelShift? @relation(fields: [fuelShiftId], references: [id], onDelete: Restrict)
+  id          String            @id @default(cuid())
+  stationId   String
+  employeeId  String
+  staffName   String
+  clockIn     DateTime          @default(now())
+  clockOut    DateTime?
+  fuelShiftId String?
+
+  @@index([stationId, employeeId, clockOut])
+  @@index([stationId, clockIn])
+}
+
+model StationStock {
+  station      Station              @relation(fields: [stationId], references: [id])
+  transactions StationTransaction[]
+  id           String               @id @default(cuid())
+  stationId    String
+  module       String
+  name         String
+  unit         String
+  quantity     Int                  @default(0)
+
+  @@unique([stationId, module, name])
+}
+
+model StationTransaction {
+  station     Station       @relation(fields: [stationId], references: [id])
+  stock       StationStock? @relation(fields: [stockId], references: [id], onDelete: Restrict)
+  operator    User          @relation(fields: [recordedBy], references: [id])
+  id          String        @id @default(cuid())
+  stationId   String
+  module      String
+  kind        String
+  description String
+  stockId     String?
+  quantity    Int?
+  cash        Int           @default(0)
+  mpesa       Int           @default(0)
+  expense     Int           @default(0)
+  recordedAt  DateTime      @default(now())
+  recordedBy  String
+
+  @@index([stationId, recordedAt])
+  @@index([stationId, module, recordedAt])
+}
+
+model StaffPumpAssignment {
+  employeeId String
+  pumpId     String
+  employee   Employee    @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  pump       StationPump @relation(fields: [pumpId], references: [id], onDelete: Cascade)
+
+  @@id([employeeId, pumpId])
+  @@index([pumpId])
+}
