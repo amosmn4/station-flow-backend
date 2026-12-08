@@ -14,25 +14,37 @@ enum UserRole {
 }
 
 enum UserStatus {
+  Inactive
   Active
   Pending
 }
 
 model Station {
-  id           String               @id @default(cuid())
-  name         String
-  city         String?
-  createdAt    DateTime             @default(now())
-  managers     User[]
-  staff        Employee[]
-  pumps        StationPump[]
-  shifts       StationFuelShift[]
-  clocks       StationClock[]
-  stock        StationStock[]
-  transactions StationTransaction[]
+  archivedAt    DateTime?
+  fleetClients  FleetClient[]
+  fleetInvoices FleetInvoice[]
+  fleetPayments FleetPayment[]
+  dailyReadings DailyPumpReading[]
+  tankReadings  FuelTankReading[]
+  id            String               @id @default(cuid())
+  name          String
+  city          String?
+  createdAt     DateTime             @default(now())
+  managers      User[]
+  staff         Employee[]
+  pumps         StationPump[]
+  shifts        StationFuelShift[]
+  clocks        StationClock[]
+  stock         StationStock[]
+  workRecords   StationWorkRecord[]
+  transactions  StationTransaction[]
 }
 
 model User {
+  fleetInvoices     FleetInvoice[]
+  fleetPayments     FleetPayment[]
+  dailyReadings     DailyPumpReading[]
+  tankReadings      FuelTankReading[]
   passwordVersion   Int                   @default(0)
   id                String                @id @default(cuid())
   name              String
@@ -58,6 +70,8 @@ model User {
 }
 
 model Employee {
+  archivedAt  DateTime?
+  sales       StationTransaction[]
   assignments StaffPumpAssignment[]
   id          String                @id @default(cuid())
   name        String
@@ -106,18 +120,29 @@ model AuditLog {
 
 // Simplified station operations. Monetary values are stored in cents (KES).
 model StationPump {
-  assignments StaffPumpAssignment[]
-  station     Station               @relation(fields: [stationId], references: [id])
-  shifts      StationFuelShift[]
-  id          String                @id @default(cuid())
-  stationId   String
-  name        String
-  fuelType    String
+  archivedAt    DateTime?
+  dailyReadings DailyPumpReading[]
+  assignments   StaffPumpAssignment[]
+  station       Station               @relation(fields: [stationId], references: [id])
+  shifts        StationFuelShift[]
+  id            String                @id @default(cuid())
+  stationId     String
+  name          String
+  fuelType      String
 
   @@unique([stationId, name])
 }
 
 model StationFuelShift {
+  voidedAt     DateTime?
+  discount     Int                   @default(0)
+  card         Int                   @default(0)
+  credit       Int                   @default(0)
+  submittedAt  DateTime?
+  saleDay      String?
+  meterOpening Decimal?              @db.Decimal(14, 3)
+  meterClosing Decimal?              @db.Decimal(14, 3)
+  invoices     FleetInvoice[]
   station      Station               @relation(fields: [stationId], references: [id])
   pump         StationPump           @relation(fields: [pumpId], references: [id])
   employee     Employee              @relation(fields: [employeeId], references: [id])
@@ -147,16 +172,22 @@ model StationFuelShift {
 }
 
 model StationFuelCloseout {
-  operator    User     @relation(fields: [recordedBy], references: [id])
-  id          String   @id @default(cuid())
-  shiftId     String
-  recordedAt  DateTime @default(now())
-  recordedBy  String
-  millilitres Int
-  expected    Int
-  cash        Int
-  mpesa       Int
-  note        String?  @db.VarChar(300)
+  discount     Int      @default(0)
+  card         Int      @default(0)
+  credit       Int      @default(0)
+  saleDay      String?
+  meterOpening Decimal? @db.Decimal(14, 3)
+  meterClosing Decimal? @db.Decimal(14, 3)
+  operator     User     @relation(fields: [recordedBy], references: [id])
+  id           String   @id @default(cuid())
+  shiftId      String
+  recordedAt   DateTime @default(now())
+  recordedBy   String
+  millilitres  Int
+  expected     Int
+  cash         Int
+  mpesa        Int
+  note         String?  @db.VarChar(300)
 
   shift StationFuelShift @relation(fields: [shiftId], references: [id])
 
@@ -180,6 +211,15 @@ model StationClock {
 }
 
 model StationStock {
+  sku          String?
+  category     String?
+  supplierId   String?
+  costPrice    Int?
+  sellingPrice Int?
+  reorderLevel Int                  @default(0)
+  grade        String?
+  packSize     String?
+  archivedAt   DateTime?
   station      Station              @relation(fields: [stationId], references: [id])
   transactions StationTransaction[]
   id           String               @id @default(cuid())
@@ -189,25 +229,32 @@ model StationStock {
   unit         String
   quantity     Int                  @default(0)
 
+  @@unique([stationId, sku])
   @@unique([stationId, module, name])
 }
 
 model StationTransaction {
-  station     Station       @relation(fields: [stationId], references: [id])
-  stock       StationStock? @relation(fields: [stockId], references: [id], onDelete: Restrict)
-  operator    User          @relation(fields: [recordedBy], references: [id])
-  id          String        @id @default(cuid())
-  stationId   String
-  module      String
-  kind        String
-  description String
-  stockId     String?
-  quantity    Int?
-  cash        Int           @default(0)
-  mpesa       Int           @default(0)
-  expense     Int           @default(0)
-  recordedAt  DateTime      @default(now())
-  recordedBy  String
+  workRecordId String?
+  voidedAt     DateTime?
+  employeeId   String?
+  employee     Employee?     @relation(fields: [employeeId], references: [id])
+  staffName    String?
+  discount     Int           @default(0)
+  station      Station       @relation(fields: [stationId], references: [id])
+  stock        StationStock? @relation(fields: [stockId], references: [id], onDelete: Restrict)
+  operator     User          @relation(fields: [recordedBy], references: [id])
+  id           String        @id @default(cuid())
+  stationId    String
+  module       String
+  kind         String
+  description  String
+  stockId      String?
+  quantity     Int?
+  cash         Int           @default(0)
+  mpesa        Int           @default(0)
+  expense      Int           @default(0)
+  recordedAt   DateTime      @default(now())
+  recordedBy   String
 
   @@index([stationId, recordedAt])
   @@index([stationId, module, recordedAt])
@@ -221,4 +268,132 @@ model StaffPumpAssignment {
 
   @@id([employeeId, pumpId])
   @@index([pumpId])
+}
+
+model FleetClient {
+  archivedAt DateTime?
+  station    Station        @relation(fields: [stationId], references: [id])
+  invoices   FleetInvoice[]
+  id         String         @id @default(cuid())
+  stationId  String
+  code       String
+  name       String
+  email      String?
+  phone      String?
+  vehicles   String?
+
+  @@unique([stationId, code])
+}
+
+model FleetInvoice {
+  workRecordId String?
+  voidedAt     DateTime?
+  station      Station           @relation(fields: [stationId], references: [id])
+  operator     User              @relation(fields: [recordedBy], references: [id])
+  client       FleetClient       @relation(fields: [clientId], references: [id])
+  shift        StationFuelShift? @relation(fields: [shiftId], references: [id])
+  id           String            @id @default(cuid())
+  stationId    String
+  clientId     String
+  reference    String
+  shiftId      String?
+  vehicle      String?
+  description  String
+  gross        Int
+  discount     Int               @default(0)
+  total        Int
+  issuedAt     DateTime
+  recordedBy   String
+  payments     FleetPayment[]
+
+  @@unique([stationId, reference])
+  @@index([stationId, issuedAt])
+  @@index([shiftId])
+}
+
+model FleetPayment {
+  voidedAt   DateTime?
+  station    Station      @relation(fields: [stationId], references: [id])
+  operator   User         @relation(fields: [recordedBy], references: [id])
+  id         String       @id @default(cuid())
+  stationId  String
+  invoiceId  String
+  invoice    FleetInvoice @relation(fields: [invoiceId], references: [id])
+  reference  String
+  method     String
+  amount     Int
+  paidAt     DateTime
+  recordedBy String
+
+  @@unique([stationId, reference])
+  @@index([stationId, paidAt])
+  @@index([invoiceId])
+}
+
+model DailyPumpReading {
+  station    Station     @relation(fields: [stationId], references: [id])
+  operator   User        @relation(fields: [recordedBy], references: [id])
+  pump       StationPump @relation(fields: [pumpId], references: [id])
+  id         String      @id @default(cuid())
+  stationId  String
+  pumpId     String
+  day        String
+  opening    Decimal     @db.Decimal(14, 3)
+  closing    Decimal     @db.Decimal(14, 3)
+  litres     Decimal     @db.Decimal(14, 3)
+  recordedBy String
+  createdAt  DateTime    @default(now())
+
+  @@unique([stationId, pumpId, day])
+  @@index([stationId, day])
+  @@index([pumpId])
+}
+
+model FuelTankReading {
+  opening    Decimal? @db.Decimal(14, 3)
+  received   Decimal? @db.Decimal(14, 3)
+  dispensed  Decimal? @db.Decimal(14, 3)
+  expected   Decimal? @db.Decimal(14, 3)
+  variance   Decimal? @db.Decimal(14, 3)
+  station    Station  @relation(fields: [stationId], references: [id])
+  operator   User     @relation(fields: [recordedBy], references: [id])
+  id         String   @id @default(cuid())
+  stationId  String
+  tank       String
+  fuelType   String
+  day        String
+  litres     Decimal  @db.Decimal(14, 3)
+  note       String?
+  recordedBy String
+  createdAt  DateTime @default(now())
+
+  @@unique([stationId, tank, day])
+  @@index([stationId, day])
+}
+
+model SavedStationReport {
+  id        String   @id @default(cuid())
+  stationId String
+  createdBy String
+  createdAt DateTime @default(now())
+  scope     String
+  criteria  Json
+  snapshot  Json
+
+  @@index([stationId, scope, createdAt])
+}
+
+model StationWorkRecord {
+  station   Station  @relation(fields: [stationId], references: [id], onDelete: Restrict)
+  id        String   @id @default(cuid())
+  stationId String
+  kind      String
+  reference String
+  status    String
+  details   Json
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([stationId, kind, reference])
+  @@index([stationId, kind, status])
 }

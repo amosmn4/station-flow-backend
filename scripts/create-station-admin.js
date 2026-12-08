@@ -8,8 +8,8 @@ async function main() {
   const password = process.env.STATION_ADMIN_PASSWORD;
   const name = process.env.STATION_ADMIN_NAME?.trim() || "Station Administrator";
   if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 190 ||
-      name.length > 120 || !password || password.length < 12 || Buffer.byteLength(password) > 72) {
-    throw new Error("Set a valid STATION_ADMIN_EMAIL and a STATION_ADMIN_PASSWORD of at least 12 characters and at most 72 bytes.");
+      name.length > 120 || !password || password.length < 8 || Buffer.byteLength(password) > 72) {
+    throw new Error("Set a valid STATION_ADMIN_EMAIL and a STATION_ADMIN_PASSWORD of at least 8 characters and at most 72 bytes.");
   }
   const hash = await bcrypt.hash(password, 12);
   await prisma.$transaction(async tx => {
