@@ -378,6 +378,24 @@ router.get("/stations/:stationId/transactions", async (req, res) => {
   send(res, { rows, total });
 });
 
+router.get("/stations/:stationId/fuel-sales", async (req, res) => {
+  const { from, to, pumpId, fuelType } = req.query;
+  requireCondition(!fuelType || fuelTypes.includes(fuelType), "Choose a fuel type.");
+  requireCondition(pumpId === undefined || (typeof pumpId === "string" && pumpId.length <= 40), "Choose a pump.");
+  const start = from ? dayStart(from) : undefined;
+  const end = to ? new Date(+dayStart(to) + 86400000) : undefined;
+  requireCondition(!start || !end || start < end, "End date must be on or after the start date.");
+  const period = { gte: start, lt: end };
+  const dateKeys = { gte: from || undefined, lte: to || undefined };
+  const shifts = await prisma.stationFuelShift.findMany({
+    where: { stationId: req.station.id, voidedAt: null, ...(pumpId ? { pumpId } : {}), ...(fuelType ? { fuelType } : {}),
+      ...(start || end ? { OR: [{ saleDay: dateKeys }, { saleDay: null, endedAt: period }, { saleDay: null, endedAt: null, openedAt: period }] } : {}) },
+    orderBy: { openedAt: "desc" },
+    take: 2000,
+  });
+  send(res, shifts);
+});
+
 async function buildReport(req, res, criteria, persist = false) {
   const stationId = req.station.id;
   const { from, to, type, employeeId, shiftId, module } = criteria;
