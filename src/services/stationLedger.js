@@ -1,6 +1,7 @@
 "use strict";
 
 const { parseCsv } = require("./stationCsv");
+const { nextReference } = require("./references");
 const today = () => new Intl.DateTimeFormat("sv-SE", { timeZone: "Africa/Nairobi" }).format(new Date());
 
 const importFields = {
@@ -41,7 +42,7 @@ function registerLedgerRoutes(router, { prisma, stationWrite, requireCondition, 
     });
   }
 
-  async function tanks(tx, stationId, input, recordedBy) {
+  function tankValues(input) {
     requireCondition(fuelTypes.includes(input.fuelType), "Choose a valid fuel type.");
     const measured = scaled(input.litres, 3, "measured fuel level", 1000000000);
     const hasOpening = input.opening !== undefined && input.opening !== "";
@@ -57,10 +58,13 @@ function registerLedgerRoutes(router, { prisma, stationWrite, requireCondition, 
       reconciliation = { opening: opening / 1000, received: received / 1000, dispensed: dispensed / 1000,
         expected: expected / 1000, variance: (measured - expected) / 1000 };
     }
+    return { fuelType: input.fuelType, litres: measured / 1000, opening: null, received: null, dispensed: null,
+      expected: null, variance: null, ...reconciliation, note: optional(input.note, "Reference or note", 190) };
+  }
+
+  async function tanks(tx, stationId, input, recordedBy) {
     return tx.fuelTankReading.create({ data: {
-      stationId, recordedBy, tank: text(input.tank, "Tank"), fuelType: input.fuelType,
-      day: businessDay(input.day), litres: measured / 1000, ...reconciliation,
-      note: optional(input.note, "Reference or note", 190),
+      stationId, recordedBy, tank: text(input.tank, "Tank"), day: businessDay(input.day), ...tankValues(input),
     } });
   }
 
@@ -68,7 +72,7 @@ function registerLedgerRoutes(router, { prisma, stationWrite, requireCondition, 
     const email = optional(input.email, "Email", 190);
     requireCondition(!email || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email), "Enter a valid client email.");
     return tx.fleetClient.create({ data: {
-      stationId, code: text(input.code, "Client code"), name: text(input.name, "Client name"), email,
+      stationId, code: input.code ? text(input.code, "Client code") : await nextReference(tx, "fleetClient", { stationId }, "CL", { field: "code", dated: false }), name: text(input.name, "Client name"), email,
       phone: optional(input.phone, "Phone", 60), vehicles: optional(input.vehicles, "Vehicle registrations", 190),
     } });
   }
@@ -86,7 +90,7 @@ function registerLedgerRoutes(router, { prisma, stationWrite, requireCondition, 
     requireCondition(gross > discount, "The invoice total must be greater than zero.");
     return tx.fleetInvoice.create({ data: {
       stationId, recordedBy, clientId: client.id, shiftId, gross, discount, total: gross - discount,
-      reference: text(input.reference, "Invoice number"), issuedAt: dayStart(businessDay(input.day)),
+      reference: input.reference ? text(input.reference, "Invoice number") : await nextReference(tx, "fleetInvoice", { stationId }, "INV"), issuedAt: dayStart(businessDay(input.day)),
       description: text(input.description, "Description"), vehicle: optional(input.vehicle, "Vehicle registration", 60),
     } });
   }
@@ -103,7 +107,8 @@ function registerLedgerRoutes(router, { prisma, stationWrite, requireCondition, 
     const paidAt = dayStart(businessDay(input.day));
     requireCondition(paidAt >= invoice.issuedAt, "Payment date cannot precede the invoice date.");
     return tx.fleetPayment.create({ data: {
-      stationId, recordedBy, invoiceId: invoice.id, reference: text(input.reference, "Payment reference"),
+      stationId, recordedBy, invoiceId: invoice.id,
+      reference: input.reference ? text(input.reference, "Payment reference") : await nextReference(tx, "fleetPayment", { stationId }, "RCP"),
       method: input.method, amount: paid, paidAt,
     } });
   }
@@ -163,6 +168,24 @@ function registerLedgerRoutes(router, { prisma, stationWrite, requireCondition, 
     requireCondition(Object.hasOwn(writers, kind), "Choose a valid ledger type.", 404);
     const row = await stationWrite(req, (tx, stationId) => writers[kind](tx, stationId, req.body, req.operator.id));
     send(res, row, 201);
+  });
+  const readings = { pumps: "dailyPumpReading", tanks: "fuelTankReading" };
+  router.post(root + "/:kind/:id/:action", async (req, res) => {
+    const { kind, id, action } = req.params;
+    requireCondition(Object.hasOwn(readings, kind) && ["edit", "remove"].includes(action), "Unknown reading action.", 404);
+    const reason = action === "remove" ? text(req.body.reason, "Reason", 190) : "Reading updated.";
+    const row = await stationWrite(req, async (tx, stationId) => {
+      const records = tx[readings[kind]];
+      const current = await records.findFirst({ where: { id, stationId } });
+      requireCondition(current, "Reading not found in this station.", 404);
+      const saved = action === "remove" ? await records.delete({ where: { id } })
+        : kind === "pumps" ? await records.update({ where: { id }, data: (({ meterOpening, meterClosing, millilitres }) =>
+          ({ opening: meterOpening, closing: meterClosing, litres: millilitres / 1000 }))(meters(req.body)) })
+        : await records.update({ where: { id }, data: tankValues(req.body) });
+      await tx.auditLog.create({ data: { userId: req.operator.id, action: `station.${kind}.${action}`, subject: id, detail: reason } });
+      return saved;
+    });
+    send(res, { id: row.id });
   });
   router.post(root + "/:kind/import", async (req, res) => {
     const { kind } = req.params;

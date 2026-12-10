@@ -12,6 +12,8 @@ const { registerLedgerRoutes } = require("../services/stationLedger");
 const router = Router();
 const modules = ["Fuel", "LPG", "Car Wash", "Auto Services", "Water", "Inventory", "Lubricants"];
 const fuelTypes = ["Diesel", "Petrol", "Kerosene"];
+const staffModules = ["Fuel", "LPG", "Water", "Auto Services", "Inventory"];
+const staffModuleFor = module => ["Car Wash", "Lubricants", "Auto Services"].includes(module) ? "Auto Services" : module;
 const stationFields = { id: true, name: true, city: true };
 
 function requireCondition(condition, message, status = 422) {
@@ -173,14 +175,15 @@ router.post("/stations/:stationId/managers/:managerId/password", async (req, res
 });
 
 const employeeFields = {
-  id: true, name: true,
+  id: true, name: true, module: true, phone: true,
 };
 
-async function findEmployee(tx, stationId, id) {
+async function findEmployee(tx, stationId, id, module) {
   const employee = await tx.employee.findFirst({
     where: { id: text(id, "Staff member"), stationId, archivedAt: null }, select: employeeFields,
   });
   requireCondition(employee, "Select a staff member from this station.", 404);
+  requireCondition(!module || employee.module === staffModuleFor(module), `Select a staff member who works in ${staffModuleFor(module)}.`, 409);
   return employee;
 }
 
@@ -197,7 +200,7 @@ router.get("/stations/:stationId/workspace", async (req, res) => {
     prisma.stationClock.findMany({ where: { stationId, clockOut: null } }),
     prisma.stationStock.findMany({ where: { stationId, archivedAt: null }, orderBy: { name: "asc" } }),
   ]);
-  send(res, { pumps, staff: employees.map(employee => ({ id: employee.id, name: employee.name, pumpIds: employee.assignments.map(row => row.pumpId) })),
+  send(res, { pumps, staff: employees.map(({ assignments, ...employee }) => ({ ...employee, pumpIds: assignments.map(row => row.pumpId) })),
     shifts, clocks, stock });
 });
 
@@ -211,10 +214,32 @@ router.post("/stations/:stationId/pumps", async (req, res) => {
 
 router.post("/stations/:stationId/staff", async (req, res) => {
   const name = text(req.body.name, "Staff name");
+  const module = req.body.module || "Fuel";
+  requireCondition(staffModules.includes(module), "Choose the module this staff member works in.");
+  const phone = req.body.phone ? text(req.body.phone, "Phone", 60) : null;
   send(res, await stationWrite(req, (tx, stationId) => tx.employee.create({
-    data: { stationId, name },
-    select: { id: true, name: true },
+    data: { stationId, name, module, phone },
+    select: employeeFields,
   })), 201);
+});
+
+router.get("/stations/:stationId/clocks", async (req, res) => {
+  const { from, to, employeeId, module, page = "1", size = "20" } = req.query;
+  requireCondition(!module || staffModules.includes(module), "Choose a staff module.");
+  requireCondition(employeeId === undefined || (typeof employeeId === "string" && employeeId.length <= 40), "Choose a staff member.");
+  requireCondition(typeof page === "string" && /^[1-9]\d{0,6}$/.test(page) && ["10", "20", "50"].includes(size), "Choose a valid page.");
+  const start = from ? dayStart(from) : undefined;
+  const end = to ? new Date(+dayStart(to) + 86400000) : undefined;
+  requireCondition(!start || !end || start < end, "End date must be on or after the start date.");
+  const where = { stationId: req.station.id, ...(employeeId ? { employeeId } : {}), ...(module ? { employee: { module } } : {}),
+    ...(start || end ? { clockIn: { gte: start, lt: end } } : {}) };
+  const [rows, total] = await prisma.$transaction([
+    prisma.stationClock.findMany({ where, orderBy: [{ clockIn: "desc" }, { id: "desc" }],
+      skip: (Number(page) - 1) * Number(size), take: Number(size),
+      include: { employee: { select: { module: true } }, shift: { select: { pumpName: true, fuelType: true } } } }),
+    prisma.stationClock.count({ where }),
+  ]);
+  send(res, { rows, total });
 });
 
 router.post("/stations/:stationId/staff/:employeeId/pumps", async (req, res) => {
@@ -222,7 +247,7 @@ router.post("/stations/:stationId/staff/:employeeId/pumps", async (req, res) => 
   requireCondition(Array.isArray(pumpIds) && pumpIds.every(id => typeof id === "string"), "Select pumps from this station.");
   const ids = [...new Set(pumpIds)];
   await stationWrite(req, async (tx, stationId) => {
-    const employee = await findEmployee(tx, stationId, req.params.employeeId);
+    const employee = await findEmployee(tx, stationId, req.params.employeeId, "Fuel");
     const count = await tx.stationPump.count({ where: { stationId, archivedAt: null, id: { in: ids } } });
     requireCondition(count === ids.length, "Select pumps from this station.");
     await tx.staffPumpAssignment.deleteMany({ where: { employeeId: employee.id } });
@@ -260,7 +285,7 @@ router.post("/stations/:stationId/shifts", async (req, res) => {
   const shift = await stationWrite(req, async (tx, stationId) => {
     const pump = await tx.stationPump.findFirst({ where: { id: text(pumpId, "Pump"), stationId, archivedAt: null } });
     requireCondition(pump, "Select a pump from this station.", 404);
-    const employee = await findEmployee(tx, stationId, employeeId);
+    const employee = await findEmployee(tx, stationId, employeeId, "Fuel");
     const pending = await tx.stationFuelShift.findFirst({
       where: { stationId, voidedAt: null, reconciledAt: null, OR: [{ submittedAt: { not: null } }, { endedAt: { not: null } }] },
     });
@@ -340,7 +365,7 @@ router.post("/stations/:stationId/transactions", async (req, res) => {
       requireCondition(balance >= 0 && balance <= 1000000000, "This movement would leave an invalid stock balance.", 409);
       await tx.stationStock.update({ where: { id: stock.id }, data: { quantity: balance } });
     }
-    const employee = kind === "sale" && req.body.employeeId ? await findEmployee(tx, stationId, req.body.employeeId) : null;
+    const employee = kind === "sale" && req.body.employeeId ? await findEmployee(tx, stationId, req.body.employeeId, module) : null;
     return tx.stationTransaction.create({
       data: { stationId, module, kind, stockId: stock?.id, quantity,
         description: stock
@@ -365,7 +390,7 @@ router.get("/stations/:stationId/transactions", async (req, res) => {
   const end = to ? new Date(+dayStart(to) + 86400000) : undefined;
   requireCondition(!start || !end || start < end, "End date must be on or after the start date.");
   const query = {
-    stationId: req.station.id, voidedAt: null, ...(module === "all" ? {} : { module }), kind: { in: groups[kind] },
+    stationId: req.station.id, voidedAt: null, ...(module === "all" ? {} : { OR: [{ module }, { stock: { module } }] }), kind: { in: groups[kind] },
     ...(["movements", "sold"].includes(kind) ? { stockId: { not: null } } : {}),
     ...(q?.trim() ? { description: { contains: q.trim() } } : {}),
     ...(start || end ? { recordedAt: { gte: start, lt: end } } : {}),
@@ -398,7 +423,12 @@ router.get("/stations/:stationId/fuel-sales", async (req, res) => {
 
 async function buildReport(req, res, criteria, persist = false) {
   const stationId = req.station.id;
-  const { from, to, type, employeeId, shiftId, module } = criteria;
+  const { from, to, type, employeeId, shiftId, module, pumpId, fuelType, columns, period: periodLabel } = criteria;
+  requireCondition(!fuelType || fuelTypes.includes(fuelType), "Choose a fuel type.");
+  requireCondition(!pumpId || (typeof pumpId === "string" && pumpId.length <= 40), "Choose a pump.");
+  requireCondition(!columns || (typeof columns === "string" && columns.length <= 2000), "Choose report columns.");
+  requireCondition(!periodLabel || (typeof periodLabel === "string" && periodLabel.length <= 40), "Choose a report period.");
+  const fuelScope = { ...(pumpId ? { pumpId } : {}), ...(fuelType ? { fuelType } : {}) };
   requireCondition(["daily", "monthly", "custom", "staff", "shift", "finance", "module"].includes(type),
     "Choose a report type.");
   requireCondition(!module || modules.includes(module), "Choose a station module.");
@@ -415,12 +445,12 @@ async function buildReport(req, res, criteria, persist = false) {
   requireCondition(!start || !end || start < end, "End date must be on or after the start date.");
   const period = start || end ? { gte: start, lt: end } : undefined;
   const dateKeys = from || to ? { gte: from || undefined, lte: to || undefined } : undefined;
-  const staff = type === "staff" && employeeId ? { employeeId: text(employeeId, "Staff member") } : {};
+  const staff = employeeId ? { employeeId: text(employeeId, "Staff member") } : {};
   const [shifts, clocks, transactions, collections, standaloneInvoices] = await Promise.all([
     module && module !== "Fuel" ? [] : prisma.stationFuelShift.findMany({
-      where: type === "finance" ? { stationId, voidedAt: null, reconciledAt: { not: null },
+      where: type === "finance" ? { stationId, voidedAt: null, reconciledAt: { not: null }, ...fuelScope, ...staff,
         ...(period ? { OR: [{ saleDay: dateKeys }, { saleDay: null, reconciledAt: period }] } : {}) }
-        : { stationId, voidedAt: null, ...staff, ...(period ? { OR: [{ saleDay: dateKeys }, { saleDay: null, endedAt: period }, { saleDay: null, endedAt: null, openedAt: period }] } : {}) },
+        : { stationId, voidedAt: null, ...staff, ...fuelScope, ...(period ? { OR: [{ saleDay: dateKeys }, { saleDay: null, endedAt: period }, { saleDay: null, endedAt: null, openedAt: period }] } : {}) },
       ...(persist ? { include: { closeouts: { orderBy: { recordedAt: "asc" } } } } : {}),
       orderBy: { openedAt: "desc" },
     }),
@@ -428,10 +458,10 @@ async function buildReport(req, res, criteria, persist = false) {
       where: { stationId, ...staff, ...(end ? { clockIn: { lt: end } } : {}), ...(start ? { OR: [{ clockOut: null }, { clockOut: { gt: start } }] } : {}) },
       orderBy: { clockIn: "desc" },
     }) : [],
-    type === "shift" ? [] : prisma.stationTransaction.findMany({
+    type === "shift" || pumpId || fuelType ? [] : prisma.stationTransaction.findMany({
       where: { stationId, voidedAt: null, recordedAt: period, ...(module ? { module } : {}),
         ...(type === "finance" ? { kind: { in: ["sale", "expense"] } } : {}),
-        ...(type === "staff" ? { ...staff, kind: "sale" } : {}) },
+        ...(employeeId ? { ...staff, kind: "sale" } : {}) },
       orderBy: { recordedAt: "desc" },
     }),
     (type === "finance" && !module) ? prisma.fleetPayment.findMany({
@@ -444,7 +474,8 @@ async function buildReport(req, res, criteria, persist = false) {
   const snapshot = { shifts, clocks, transactions, collections, standaloneBilled: standaloneInvoices?._sum.total ?? 0 };
   if (!persist) return send(res, snapshot);
   const scope = module || (type === "staff" || type === "finance" ? type : "operations");
-  const saved = await saveReport(req, scope, { from: from || "", to: to || "", type, module: module || "", employeeId: employeeId || "" }, snapshot);
+  const saved = await saveReport(req, scope, { from: from || "", to: to || "", type, module: module || "", employeeId: employeeId || "",
+    pumpId: pumpId || "", fuelType: fuelType || "", columns: columns || "", period: periodLabel || "" }, snapshot);
   send(res, saved, 201);
 }
 
@@ -476,7 +507,7 @@ router.delete("/stations/:stationId/saved-reports/:id", async (req, res) => {
 });
 
 require("../services/stationMaintenance").registerMaintenance(router, {
-  stationWrite, requireCondition, text, send, fuelTypes,
+  stationWrite, requireCondition, text, send, fuelTypes, staffModules,
 });
 
 module.exports = router;

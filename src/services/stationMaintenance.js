@@ -1,6 +1,6 @@
 "use strict";
 
-function registerMaintenance(router, { stationWrite, requireCondition: ensure, text, send, fuelTypes }) {
+function registerMaintenance(router, { stationWrite, requireCondition: ensure, text, send, fuelTypes, staffModules }) {
   const prefix = "/stations/:stationId/maintain";
   const adminTypes = ["station", "manager"];
   const model = { station: "station", manager: "user", staff: "employee", pump: "stationPump", stock: "stationStock", client: "fleetClient",
@@ -42,6 +42,18 @@ function registerMaintenance(router, { stationWrite, requireCondition: ensure, t
           const unit = text(body.unit, "Unit", 30);
           ensure(unit === row.unit || row.quantity === 0, "Empty or transfer the stock before changing its unit.", 409);
           data.unit = unit;
+        }
+        if (kind === "staff") {
+          if (body.module !== undefined) {
+            ensure(staffModules.includes(body.module), "Choose the module this staff member works in.");
+            if (body.module !== row.module && row.module === "Fuel") {
+              const open = await tx.stationFuelShift.count({ where: { stationId, employeeId: id, voidedAt: null, reconciledAt: null } });
+              ensure(!open, "Reconcile this staff member's fuel shift before moving them to another module.", 409);
+              await tx.staffPumpAssignment.deleteMany({ where: { employeeId: id } });
+            }
+            data.module = body.module;
+          }
+          if (body.phone !== undefined) data.phone = body.phone ? text(body.phone, "Phone", 60) : null;
         }
         if (kind === "client") for (const key of ["email", "phone", "vehicles"]) data[key] = body[key] ? text(body[key], key, 190) : null;
         await records.update({ where: { id }, data });

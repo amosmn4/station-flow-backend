@@ -8,7 +8,8 @@
     "start": "node index.js",
     "db:generate": "prisma generate",
     "db:migrate": "prisma migrate deploy",
-    "admin:create": "node scripts/create-station-admin.js"
+    "admin:create": "node scripts/create-station-admin.js",
+    "test": "node --test --test-concurrency=1 tests/stock.test.js"
   },
   "dependencies": {
     "@prisma/client": "6.19.3",

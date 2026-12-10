@@ -1,9 +1,18 @@
 "use strict";
 
 const catalog = require("./stationWorkCatalog");
+const { nextReference } = require("./references");
+const prefixes = { suppliers: "SUP", orders: "PO", receipts: "GRN", counts: "CNT", cylinders: "CYL", refills: "RF", exchanges: "EX",
+  lpgOrders: "LO", jobs: "JOB", servicePrices: "SVC", quotes: "QT", warranties: "WR", washPackages: "PKG", washQueue: "WSH",
+  washBookings: "BK", machines: "EQ", equipmentService: "ES", waterProduction: "PRD", waterPackages: "WPK", deliveries: "DL" };
 const lpg = ["cylinders", "refills", "exchanges", "lpgOrders"];
 const water = ["waterProduction", "waterPackages", "deliveries"];
 const numeric = ["quantity", "whole", "decimal", "money"];
+const autoServices = ["jobs", "servicePrices", "quotes", "warranties", "washPackages", "washQueue", "washBookings"];
+const workModule = (kind, item) => lpg.includes(kind) ? "LPG" : ["washQueue", "washPackages", "washBookings"].includes(kind) ? "Car Wash"
+  : autoServices.includes(kind) ? "Auto Services" : water.includes(kind) ? "Water" : item.module;
+const staffModuleFor = kind => lpg.includes(kind) ? "LPG" : autoServices.includes(kind) ? "Auto Services"
+  : ["waterProduction", "waterPackages", "deliveries", "machines", "equipmentService"].includes(kind) ? "Water" : "Inventory";
 
 function registerStationWork(router, { prisma, stationWrite, requireCondition: ensure, text, scaled, amount, dayStart, send }) {
   const base = "/stations/:stationId/work-records";
@@ -35,7 +44,8 @@ function registerStationWork(router, { prisma, stationWrite, requireCondition: e
   async function fieldsFor(tx, stationId, kind, body) {
     const details = {};
     for (const { key, label, type, optional, options } of specFor(kind).fields) {
-      const raw = body[key];
+      let raw = body[key];
+      if (type === "suppliers" && raw === "new") raw = (await newSupplier(tx, stationId, body)).id;
       if (optional && (raw === "" || raw == null)) continue;
       if (numeric.includes(type)) {
         const digits = type === "money" ? 2 : type === "decimal" ? 3 : 0;
@@ -55,7 +65,9 @@ function registerStationWork(router, { prisma, stationWrite, requireCondition: e
       if (Object.hasOwn(catalog, type)) await recordFor(tx, stationId, type, value);
       if (type === "staff" || type === "client") {
         const model = type === "staff" ? tx.employee : tx.fleetClient;
-        ensure(await model.findFirst({ where: { id: value, stationId, archivedAt: null } }), `Choose a valid ${label}.`, 404);
+        const scope = type === "staff" ? { module: staffModuleFor(kind) } : {};
+        ensure(await model.findFirst({ where: { id: value, stationId, archivedAt: null, ...scope } }),
+          type === "staff" ? `Choose a staff member who works in ${scope.module}.` : `Choose a valid ${label}.`, 404);
       }
       details[key] = value;
     }
@@ -77,7 +89,16 @@ function registerStationWork(router, { prisma, stationWrite, requireCondition: e
     return details;
   }
 
-  async function move(tx, req, record, id, delta, kind) {
+  async function newSupplier(tx, stationId, body) {
+    const name = text(body.newSupplierName, "New supplier name");
+    ensure(!await tx.stationWorkRecord.findFirst({ where: { stationId, kind: "suppliers", details: { path: "$.name", equals: name } } }),
+      "A supplier with that name already exists. Select it from the list.", 409);
+    const phone = body.newSupplierPhone ? text(body.newSupplierPhone, "Supplier phone", 60) : undefined;
+    const reference = await nextReference(tx, "stationWorkRecord", { stationId, kind: "suppliers" }, prefixes.suppliers);
+    return tx.stationWorkRecord.create({ data: { stationId, kind: "suppliers", reference, status: "Active", details: { name, ...(phone && { phone }) } } });
+  }
+
+  async function move(tx, req, record, id, delta, kind, extra = {}) {
     const { stationId, reference } = record;
     const item = await stockFor(tx, stationId, id, record.kind);
     const quantity = item.quantity + delta;
@@ -85,10 +106,10 @@ function registerStationWork(router, { prisma, stationWrite, requireCondition: e
     if (!delta) return;
     await tx.stationStock.update({ where: { id }, data: { quantity } });
     await tx.stationTransaction.create({ data: {
-      stationId, stockId: id, workRecordId: record.id, module: item.module,
+      stationId, stockId: id, workRecordId: record.id, module: workModule(record.kind, item),
       kind: kind || (delta > 0 ? "stock_in" : "stock_out"), quantity: Math.abs(delta),
       description: `${catalog[record.kind].label} · ${reference} · ${item.name}`.slice(0, 191),
-      recordedAt: record.details.date ? dayStart(record.details.date) : undefined, recordedBy: req.operator.id,
+      recordedAt: record.details.date ? dayStart(record.details.date) : undefined, recordedBy: req.operator.id, ...extra,
     } });
   }
 
@@ -112,12 +133,15 @@ function registerStationWork(router, { prisma, stationWrite, requireCondition: e
   router.post(base + "/:kind", async (req, res) => {
     const { kind } = req.params;
     const spec = specFor(kind);
-    const reference = text(req.body.reference, kind === "cylinders" ? "Serial number" : "Reference", 80);
+    const typed = req.body.reference ? text(req.body.reference, kind === "cylinders" ? "Serial number" : "Reference", 80) : null;
+    const postNow = req.body.post === "true" && Boolean(spec.nextStatus);
     send(res, await stationWrite(req, async (tx, stationId) => {
       let details = await fieldsFor(tx, stationId, kind, req.body);
       if (kind === "counts") details = await countSnapshot(tx, stationId, details);
+      const reference = typed ?? await nextReference(tx, "stationWorkRecord", { stationId, kind }, prefixes[kind]);
       ensure(!await tx.stationWorkRecord.findFirst({ where: { stationId, kind, reference } }), "That reference already exists.", 409);
-      return tx.stationWorkRecord.create({ data: { stationId, kind, reference, status: spec.status, details } });
+      const created = await tx.stationWorkRecord.create({ data: { stationId, kind, reference, status: spec.status, details } });
+      return postNow ? advance(tx, req, stationId, kind, created.id) : created;
     }), 201);
   });
 
@@ -147,9 +171,12 @@ function registerStationWork(router, { prisma, stationWrite, requireCondition: e
 
   router.post(base + "/:kind/:id/advance", async (req, res) => {
     const { kind, id } = req.params;
-    const spec = specFor(kind);
-    ensure(spec.nextStatus, "No posting action is available for this record.");
-    send(res, await stationWrite(req, async (tx, stationId) => {
+    ensure(specFor(kind).nextStatus, "No posting action is available for this record.");
+    send(res, await stationWrite(req, (tx, stationId) => advance(tx, req, stationId, kind, id)));
+  });
+
+  async function advance(tx, req, stationId, kind, id) {
+      const spec = specFor(kind);
       const record = await recordFor(tx, stationId, kind, id);
       ensure(record.status === spec.status, "This record has already been posted.", 409);
       const d = await fieldsFor(tx, stationId, kind, record.details);
@@ -192,18 +219,26 @@ function registerStationWork(router, { prisma, stationWrite, requireCondition: e
         await move(tx, req, record, d.stockId, d.quantity);
       }
       if (kind === "exchanges") {
-        const full = await recordFor(tx, stationId, "cylinders", d.cylinderId);
-        const empty = await recordFor(tx, stationId, "cylinders", d.returnedCylinderId);
-        ensure(full.id !== empty.id && full.details.stockId !== d.emptyStockId && full.details.size === empty.details.size,
-          "Select two cylinders of the same size and distinct full and empty stock items.");
-        ensure(full.details.condition === "Full" && full.details.availability === "Available", "The full cylinder is unavailable.", 409);
-        ensure(empty.details.condition === "Empty" && empty.details.availability === "Unavailable", "The returned cylinder must be empty and outside station stock.", 409);
-        await move(tx, req, record, full.details.stockId, -1);
-        await move(tx, req, record, d.emptyStockId, 1);
-        await tx.stationWorkRecord.update({ where: { id: full.id }, data: { details: { ...full.details,
-          condition: "Empty", availability: "Unavailable", lastExchange: record.reference } } });
-        await tx.stationWorkRecord.update({ where: { id: empty.id }, data: { details: { ...empty.details,
-          stockId: d.emptyStockId, availability: "Available", lastExchange: record.reference } } });
+        ensure(d.fullStockId !== d.emptyStockId, "Choose different stock items for full and empty cylinders.");
+        const paid = amount(d.cash ?? 0, "cash") + amount(d.mpesa ?? 0, "M-Pesa");
+        ensure(paid > 0, "Enter the cash or M-Pesa received for the refill.");
+        const staff = d.staffId ? await tx.employee.findFirst({ where: { id: d.staffId, stationId }, select: { id: true, name: true } }) : null;
+        if (d.cylinderId || d.returnedCylinderId) {
+          ensure(d.cylinderId && d.returnedCylinderId && d.quantity === 1, "Serial tracking needs both serials and a quantity of 1.");
+          const full = await recordFor(tx, stationId, "cylinders", d.cylinderId);
+          const empty = await recordFor(tx, stationId, "cylinders", d.returnedCylinderId);
+          ensure(full.id !== empty.id && full.details.size === empty.details.size && full.details.stockId === d.fullStockId,
+            "Select two cylinders of the same size, with the full cylinder in the selected full stock.");
+          ensure(full.details.condition === "Full" && full.details.availability === "Available", "The full cylinder is unavailable.", 409);
+          ensure(empty.details.condition === "Empty" && empty.details.availability === "Unavailable", "The returned cylinder must be empty and outside station stock.", 409);
+          await tx.stationWorkRecord.update({ where: { id: full.id }, data: { details: { ...full.details,
+            condition: "Empty", availability: "Unavailable", lastExchange: record.reference } } });
+          await tx.stationWorkRecord.update({ where: { id: empty.id }, data: { details: { ...empty.details,
+            stockId: d.emptyStockId, availability: "Available", lastExchange: record.reference } } });
+        }
+        await move(tx, req, record, d.fullStockId, -d.quantity, "sale", { cash: amount(d.cash ?? 0, "cash"), mpesa: amount(d.mpesa ?? 0, "M-Pesa"),
+          employeeId: staff?.id, staffName: staff?.name });
+        await move(tx, req, record, d.emptyStockId, d.quantity);
       }
       if (kind === "lpgOrders") {
         const gross = d.quantity * amount(d.price, "unit price");
@@ -230,8 +265,7 @@ function registerStationWork(router, { prisma, stationWrite, requireCondition: e
         await move(tx, req, record, d.stockId, -d.loaded);
       }
       return tx.stationWorkRecord.update({ where: { id }, data: { status: spec.nextStatus, details: d } });
-    }));
-  });
+  }
 
   router.post(base + "/:kind/:id/cancel", async (req, res) => {
     const { kind, id } = req.params;
@@ -255,7 +289,8 @@ function registerStationWork(router, { prisma, stationWrite, requireCondition: e
       if (Object.hasOwn(body, key)) fields[key] = body[key] === "" ? null : amount(body[key], key);
     }
     if (Object.hasOwn(body, "supplierId")) {
-      fields.supplierId = body.supplierId ? (await recordFor(tx, stationId, "suppliers", text(body.supplierId, "Supplier"))).id : null;
+      fields.supplierId = body.supplierId === "new" ? (await newSupplier(tx, stationId, body)).id
+        : body.supplierId ? (await recordFor(tx, stationId, "suppliers", text(body.supplierId, "Supplier"))).id : null;
     }
     if (Object.hasOwn(body, "reorderLevel")) fields.reorderLevel = scaled(body.reorderLevel || "0", 0, "reorder level");
     return fields;

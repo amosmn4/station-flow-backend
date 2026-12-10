@@ -75,10 +75,15 @@ module.exports = {
   "exchanges": {
     "label": "Cylinder exchanges", "status": "Draft", "action": "Post exchange", "nextStatus": "Posted",
     "fields": [
-      {"key": "cylinderId", "label": "Full cylinder issued", "type": "cylinders"},
-      {"key": "returnedCylinderId", "label": "Empty cylinder returned", "type": "cylinders"},
-      {"key": "emptyStockId", "label": "Empty cylinder stock item", "type": "stock"},
+      {"key": "fullStockId", "label": "Full cylinder given out", "type": "stock"},
+      {"key": "emptyStockId", "label": "Empty cylinder received", "type": "stock"},
+      {"key": "quantity", "label": "Number of cylinders", "type": "quantity"},
+      {"key": "cash", "label": "Cash received (KES)", "type": "money", "optional": true},
+      {"key": "mpesa", "label": "M-Pesa received (KES)", "type": "money", "optional": true},
+      {"key": "staffId", "label": "Served by", "type": "staff", "optional": true},
       {"key": "clientId", "label": "Customer account (optional)", "type": "client", "optional": true},
+      {"key": "cylinderId", "label": "Full cylinder serial (optional)", "type": "cylinders", "optional": true},
+      {"key": "returnedCylinderId", "label": "Returned cylinder serial (optional)", "type": "cylinders", "optional": true},
       {"key": "date", "label": "Date", "type": "date"},
     ],
   },

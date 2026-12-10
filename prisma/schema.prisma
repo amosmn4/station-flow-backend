@@ -75,12 +75,15 @@ model Employee {
   assignments StaffPumpAssignment[]
   id          String                @id @default(cuid())
   name        String
+  module      String                @default("Fuel")
+  phone       String?
   stationId   String
   station     Station               @relation(fields: [stationId], references: [id])
   shifts      StationFuelShift[]
   clocks      StationClock[]
 
   @@index([stationId])
+  @@index([stationId, module])
 }
 
 model RefreshToken {
