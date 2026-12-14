@@ -1,41 +1,8 @@
 "use strict";
 
-const { parseCsv } = require("./stationCsv");
 const { nextReference } = require("./references");
 const today = () => new Intl.DateTimeFormat("sv-SE", { timeZone: "Africa/Nairobi" }).format(new Date());
 
-const importFields = {
-  pumps: ["pump", "nozzle", "day", "opening", "closing"],
-  tanks: ["tank", "fuelType", "day", "litres", "opening", "received", "dispensed", "note"],
-  clients: ["code", "name", "email", "phone", "vehicles"],
-  invoices: ["clientCode", "reference", "shiftId", "vehicle", "description", "gross", "discount", "day"],
-  payments: ["invoiceReference", "reference", "method", "amount", "day"],
-  closeouts: ["shiftId", "nozzle", "day", "opening", "closing", "litres", "cash", "mpesa", "card", "discount", "note"],
-};
-
-const shiftFields = ["day", "cash", "mpesa", "card", "discount", "note"];
-
-function groupCloseouts(rows, requireCondition) {
-  const shifts = new Map();
-  rows.forEach((row, index) => {
-    const key = row.shiftId || `row-${index}`;
-    if (!shifts.has(key)) shifts.set(key, { index, rows: [] });
-    shifts.get(key).rows.push(row);
-  });
-  return [...shifts.values()].map(({ index, rows: group }) => {
-    if (group.length === 1 && !group[0].nozzle) return { index, row: group[0] };
-    const shared = Object.fromEntries(shiftFields.map(field => {
-      const values = [...new Set(group.map(row => row[field]).filter(Boolean))];
-      requireCondition(values.length <= 1, `CSV record ${index + 1}: rows for one shift have different ${field} values. No rows were saved.`);
-      return [field, values[0]];
-    }));
-    const nozzles = group.map(row => {
-      requireCondition(row.nozzle, `CSV record ${index + 1}: name the nozzle on every row of a multi-nozzle shift. No rows were saved.`);
-      return { nozzle: row.nozzle, opening: row.opening, closing: row.closing, litres: row.litres };
-    });
-    return { index, row: { shiftId: group[0].shiftId, ...shared, nozzles } };
-  });
-}
 
 function registerLedgerRoutes(router, { prisma, stationWrite, requireCondition, text, amount, scaled, dayStart, send, fuelTypes, saveReport, nozzles }) {
   const root = "/stations/:stationId/ledger";
@@ -99,6 +66,7 @@ function registerLedgerRoutes(router, { prisma, stationWrite, requireCondition, 
     return tx.fleetClient.create({ data: {
       stationId, code: input.code ? text(input.code, "Client code") : await nextReference(tx, "fleetClient", { stationId }, "CL", { field: "code", dated: false }), name: text(input.name, "Client name"), email,
       phone: optional(input.phone, "Phone", 60), vehicles: optional(input.vehicles, "Vehicle registrations", 190),
+      discount: input.discount ? amount(input.discount, "fuel discount per litre") : 0,
     } });
   }
 
@@ -106,15 +74,31 @@ function registerLedgerRoutes(router, { prisma, stationWrite, requireCondition, 
     const client = await tx.fleetClient.findFirst({ where: { stationId, archivedAt: null, code: text(input.clientCode, "Client code") } });
     requireCondition(client, "Client code was not found in this station.", 404);
     const shiftId = optional(input.shiftId, "Shift ID");
+    let shift = null;
     if (shiftId) {
-      const shift = await tx.stationFuelShift.findFirst({ where: { stationId, id: shiftId, voidedAt: null } });
+      shift = await tx.stationFuelShift.findFirst({ where: { stationId, id: shiftId, voidedAt: null }, include: { nozzles: true } });
       requireCondition(shift && !shift.reconciledAt, "Select a station shift that has not been reconciled.", 409);
     }
-    const gross = amount(input.gross, "invoice gross amount");
-    const discount = amount(input.discount || "0", "invoice discount");
+    const fuelType = input.fuelType || null;
+    requireCondition(!fuelType || fuelTypes.includes(fuelType), "Choose a fuel type.");
+    const millilitres = fuelType ? scaled(input.litres, 3, "litres", 100000000) : null;
+    requireCondition(!fuelType || millilitres > 0, "Enter the litres supplied.");
+    let gross;
+    if (input.gross) gross = amount(input.gross, "invoice gross amount");
+    else {
+      requireCondition(fuelType, "Enter the gross amount, or choose a fuel and litres.");
+      const line = shift?.nozzles.find(item => item.fuelType === fuelType);
+      const price = line ? { price: line.price, discount: line.discount } : await tx.fuelPrice.findFirst({
+        where: { stationId, fuelType }, orderBy: [{ effectiveFrom: "desc" }, { id: "desc" }] });
+      requireCondition(price, `Set the ${fuelType} price under Fuel, Prices, or enter the gross amount.`, 409);
+      gross = Math.round(millilitres * (price.price - price.discount) / 1000);
+    }
+    const fleetDiscount = millilitres ? Math.round(millilitres * client.discount / 1000) : 0;
+    const discount = amount(input.discount || "0", "invoice discount") + fleetDiscount;
     requireCondition(gross > discount, "The invoice total must be greater than zero.");
     return tx.fleetInvoice.create({ data: {
       stationId, recordedBy, clientId: client.id, shiftId, gross, discount, total: gross - discount,
+      fleetDiscount, fuelType, litres: millilitres === null ? null : millilitres / 1000,
       reference: input.reference ? text(input.reference, "Invoice number") : await nextReference(tx, "fleetInvoice", { stationId }, "INV"), issuedAt: dayStart(businessDay(input.day)),
       description: text(input.description, "Description"), vehicle: optional(input.vehicle, "Vehicle registration", 60),
     } });
@@ -155,7 +139,7 @@ function registerLedgerRoutes(router, { prisma, stationWrite, requireCondition, 
     const { _sum } = await tx.fleetInvoice.aggregate({ where: { stationId, shiftId: current.id, voidedAt: null },
       _sum: { total: true, discount: true } });
     const credit = _sum.total ?? 0;
-    const discount = amount(input.discount || "0", "other discounts") + (_sum.discount ?? 0);
+    const discount = amount(input.discount || "0", "other discounts") + (_sum.discount ?? 0) + (lines?.discount ?? 0);
     requireCondition(discount <= expected && credit <= expected - discount,
       "Discounts and linked invoices cannot exceed gross pump sales.");
     const reconciled = expected - discount === cash + mpesa + card + credit;
@@ -213,27 +197,6 @@ function registerLedgerRoutes(router, { prisma, stationWrite, requireCondition, 
       return saved;
     });
     send(res, { id: row.id });
-  });
-  router.post(root + "/:kind/import", async (req, res) => {
-    const { kind } = req.params;
-    requireCondition(Object.hasOwn(writers, kind), "Choose a valid CSV template.", 404);
-    const rows = parseCsv(req.body.csv, importFields[kind]);
-    const records = kind === "closeouts" ? groupCloseouts(rows, requireCondition) : rows.map((row, index) => ({ index, row }));
-    const result = await stationWrite(req, async (tx, stationId) => {
-      let reconciled = 0;
-      for (const { index, row } of records) {
-        try {
-          const saved = await writers[kind](tx, stationId, row, req.operator.id);
-          if (kind === "closeouts" && saved.reconciledAt) reconciled++;
-        } catch (error) {
-          if (!error.status && error.code !== "P2002") throw error;
-          const message = error.code === "P2002" ? "Duplicate reference or reading." : error.message;
-          throw Object.assign(new Error(`CSV record ${index + 1}: ${message} No rows were saved.`), { status: 422 });
-        }
-      }
-      return { count: rows.length, reconciled };
-    });
-    send(res, result, 201);
   });
 
   async function ledger(req, res, criteria, persist = false) {

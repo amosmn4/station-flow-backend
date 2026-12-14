@@ -27,6 +27,7 @@ model Station {
   dailyReadings DailyPumpReading[]
   tankReadings  FuelTankReading[]
   nozzles       PumpNozzle[]
+  fuelPrices    FuelPrice[]
   id            String               @id @default(cuid())
   name          String
   city          String?
@@ -46,6 +47,7 @@ model User {
   fleetPayments     FleetPayment[]
   dailyReadings     DailyPumpReading[]
   tankReadings      FuelTankReading[]
+  fuelPrices        FuelPrice[]
   passwordVersion   Int                   @default(0)
   id                String                @id @default(cuid())
   name              String
@@ -128,9 +130,10 @@ model StationPump {
   dailyReadings DailyPumpReading[]
   assignments   StaffPumpAssignment[]
   nozzles       PumpNozzle[]
-  station       Station               @relation(fields: [stationId], references: [id])
+  shiftLines    StationFuelShiftNozzle[]
+  station       Station                  @relation(fields: [stationId], references: [id])
   shifts        StationFuelShift[]
-  id            String                @id @default(cuid())
+  id            String                   @id @default(cuid())
   stationId     String
   name          String
   fuelType      String
@@ -150,13 +153,13 @@ model StationFuelShift {
   invoices     FleetInvoice[]
   nozzles      StationFuelShiftNozzle[]
   station      Station                  @relation(fields: [stationId], references: [id])
-  pump         StationPump              @relation(fields: [pumpId], references: [id])
+  pump         StationPump?             @relation(fields: [pumpId], references: [id])
   employee     Employee                 @relation(fields: [employeeId], references: [id])
   operator     User                     @relation(fields: [openedBy], references: [id])
   clocks       StationClock[]
   id           String                   @id @default(cuid())
   stationId    String
-  pumpId       String
+  pumpId       String?
   employeeId   String
   pumpName     String
   fuelType     String
@@ -201,12 +204,16 @@ model PumpNozzle {
 model StationFuelShiftNozzle {
   shift           StationFuelShift @relation(fields: [shiftId], references: [id], onDelete: Cascade)
   nozzle          PumpNozzle       @relation(fields: [nozzleId], references: [id])
+  pump            StationPump      @relation(fields: [pumpId], references: [id])
   id              String           @id @default(cuid())
   shiftId         String
+  pumpId          String
+  pumpName        String
   nozzleId        String
   nozzleName      String
   fuelType        String
   price           Int
+  discount        Int              @default(0)
   expectedOpening Decimal?         @db.Decimal(14, 3)
   meterOpening    Decimal?         @db.Decimal(14, 3)
   meterClosing    Decimal?         @db.Decimal(14, 3)
@@ -216,6 +223,23 @@ model StationFuelShiftNozzle {
 
   @@unique([shiftId, nozzleId])
   @@index([nozzleId])
+  @@index([pumpId])
+}
+
+// Station fuel price list. The latest row per fuel type is the current price.
+model FuelPrice {
+  station       Station  @relation(fields: [stationId], references: [id])
+  operator      User     @relation(fields: [setBy], references: [id])
+  id            String   @id @default(cuid())
+  stationId     String
+  fuelType      String
+  price         Int
+  discount      Int      @default(0)
+  effectiveFrom DateTime @default(now())
+  setBy         String
+  note          String?  @db.VarChar(190)
+
+  @@index([stationId, fuelType, effectiveFrom])
 }
 
 model StationFuelCloseout {
@@ -329,30 +353,34 @@ model FleetClient {
   email      String?
   phone      String?
   vehicles   String?
+  discount   Int            @default(0)
 
   @@unique([stationId, code])
 }
 
 model FleetInvoice {
-  workRecordId String?
-  voidedAt     DateTime?
-  station      Station           @relation(fields: [stationId], references: [id])
-  operator     User              @relation(fields: [recordedBy], references: [id])
-  client       FleetClient       @relation(fields: [clientId], references: [id])
-  shift        StationFuelShift? @relation(fields: [shiftId], references: [id])
-  id           String            @id @default(cuid())
-  stationId    String
-  clientId     String
-  reference    String
-  shiftId      String?
-  vehicle      String?
-  description  String
-  gross        Int
-  discount     Int               @default(0)
-  total        Int
-  issuedAt     DateTime
-  recordedBy   String
-  payments     FleetPayment[]
+  workRecordId  String?
+  voidedAt      DateTime?
+  station       Station           @relation(fields: [stationId], references: [id])
+  operator      User              @relation(fields: [recordedBy], references: [id])
+  client        FleetClient       @relation(fields: [clientId], references: [id])
+  shift         StationFuelShift? @relation(fields: [shiftId], references: [id])
+  id            String            @id @default(cuid())
+  stationId     String
+  clientId      String
+  reference     String
+  shiftId       String?
+  vehicle       String?
+  description   String
+  gross         Int
+  discount      Int               @default(0)
+  fleetDiscount Int               @default(0)
+  fuelType      String?
+  litres        Decimal?          @db.Decimal(12, 3)
+  total         Int
+  issuedAt      DateTime
+  recordedBy    String
+  payments      FleetPayment[]
 
   @@unique([stationId, reference])
   @@index([stationId, issuedAt])

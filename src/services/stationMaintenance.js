@@ -8,7 +8,7 @@ async function releasedName(records, row, scope, now) {
   return taken ? `${label.slice(0, -1)}, #${row.id.slice(-4)})` : label;
 }
 
-function registerMaintenance(router, { stationWrite, requireCondition: ensure, text, send, staffModules, nozzles }) {
+function registerMaintenance(router, { stationWrite, requireCondition: ensure, text, amount, send, staffModules, nozzles }) {
   const prefix = "/stations/:stationId/maintain";
   const adminTypes = ["station", "manager"];
   const model = { station: "station", manager: "user", staff: "employee", pump: "stationPump", nozzle: "pumpNozzle", stock: "stationStock", client: "fleetClient",
@@ -44,9 +44,9 @@ function registerMaintenance(router, { stationWrite, requireCondition: ensure, t
         }
         if (kind === "nozzle") {
           Object.assign(data, nozzles.nozzleFields({ ...body, name: data.name }));
-          const changed = data.fuelType !== row.fuelType || (data.lastMeter !== undefined && Number(data.lastMeter) !== Number(row.lastMeter));
+          const changed = data.lastMeter !== undefined && Number(data.lastMeter) !== Number(row.lastMeter);
           ensure(!changed || !await nozzles.pumpHasActiveShift(tx, stationId, row.pumpId),
-            "Reconcile this pump's shift before changing the nozzle's fuel type or meter.", 409);
+            "Close this pump's shift before changing the nozzle's meter.", 409);
         }
         if (kind === "stock") {
           const unit = text(body.unit, "Unit", 30);
@@ -65,13 +65,15 @@ function registerMaintenance(router, { stationWrite, requireCondition: ensure, t
           }
           if (body.phone !== undefined) data.phone = body.phone ? text(body.phone, "Phone", 60) : null;
         }
-        if (kind === "client") for (const key of ["email", "phone", "vehicles"]) data[key] = body[key] ? text(body[key], key, 190) : null;
+        if (kind === "client") {
+          for (const key of ["email", "phone", "vehicles"]) data[key] = body[key] ? text(body[key], key, 190) : null;
+          if (body.discount !== undefined) data.discount = body.discount === "" ? 0 : amount(body.discount, "fuel discount per litre");
+        }
         await records.update({ where: { id }, data });
-        if (kind === "nozzle") await nozzles.syncPumpFuel(tx, row.pumpId);
       }
       if (action === "remove") {
         if (["staff", "pump", "station"].includes(kind)) {
-          const scope = kind === "staff" ? { employeeId: id } : kind === "pump" ? { pumpId: id } : {};
+          const scope = kind === "staff" ? { employeeId: id } : kind === "pump" ? nozzles.pumpScope(id) : {};
           const active = await tx.stationFuelShift.count({ where: { stationId, ...scope, voidedAt: null, reconciledAt: null } });
           ensure(!active, "Reconcile active shifts before removing this record.", 409);
           if (kind !== "pump") {
@@ -94,7 +96,7 @@ function registerMaintenance(router, { stationWrite, requireCondition: ensure, t
             "Settle the client’s outstanding invoices before removing them.", 409);
         }
         if (kind === "nozzle") ensure(!await nozzles.pumpHasActiveShift(tx, stationId, row.pumpId),
-          "Reconcile this pump's shift before removing a nozzle.", 409);
+          "Close this pump's shift before removing a nozzle.", 409);
         if (kind === "pump") await tx.pumpNozzle.updateMany({ where: { pumpId: id, archivedAt: null }, data: { archivedAt: now } });
         if (kind === "stock") ensure(row.quantity === 0, "Stock must be zero before removing the item.", 409);
         if (kind === "manager" || kind === "station") {
@@ -112,7 +114,6 @@ function registerMaintenance(router, { stationWrite, requireCondition: ensure, t
         const scope = kind === "pump" ? { stationId } : { pumpId: row.pumpId };
         const name = ["pump", "nozzle"].includes(kind) ? { name: await releasedName(records, row, scope, now) } : {};
         if (kind !== "manager") await records.update({ where: { id }, data: { archivedAt: now, ...name } });
-        if (kind === "nozzle") await nozzles.syncPumpFuel(tx, row.pumpId);
       }
       if (action === "void") {
         ensure(!row.workRecordId, "This posting is linked to a module workflow and must stay with its source record.", 409);

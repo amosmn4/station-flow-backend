@@ -160,12 +160,18 @@ test("pump readings can be edited and deleted", async () => {
   assert.equal(await prisma.dailyPumpReading.count({ where: { id: reading.id } }), 0);
 });
 
-test("fuel shifts accept only fuel staff", async () => {
+test("fuel shifts need a price set once under Prices and accept only fuel staff", async () => {
   const pump = await prisma.stationPump.findFirst({ where: { stationId: station.id } });
-  const refused = await api("POST", "/shifts", { employeeId: staff.lpg.id, pumpId: pump.id, price: "180" });
-  assert.equal(refused.status, 409);
   const attendant = await ok("POST", "/staff", { name: "Pump Attendant", module: "Fuel" });
-  const shift = await ok("POST", "/shifts", { employeeId: attendant.id, pumpId: pump.id, price: "180" });
+  const unpriced = await api("POST", "/shifts", { employeeId: attendant.id, pumpIds: [pump.id] });
+  assert.equal(unpriced.status, 409);
+  const set = await ok("POST", "/fuel-prices", { prices: { Diesel: "180", Petrol: "190" } });
+  assert.equal(set.changed, 2);
+  assert.equal((await ok("POST", "/fuel-prices", { prices: { Diesel: "180" } })).changed, 0);
+  const refused = await api("POST", "/shifts", { employeeId: staff.lpg.id, pumpIds: [pump.id] });
+  assert.equal(refused.status, 409);
+  const shift = await ok("POST", "/shifts", { employeeId: attendant.id, pumpIds: [pump.id] });
+  assert.equal(shift.price, 18000);
   const clock = await prisma.stationClock.findFirst({ where: { employeeId: attendant.id, clockOut: null } });
   assert.equal(clock.fuelShiftId, shift.id);
 });
@@ -173,7 +179,7 @@ test("fuel shifts accept only fuel staff", async () => {
 test("report builder filters by fuel type and saves the chosen columns", async () => {
   const petrol = await ok("POST", "/pumps", { name: "Pump B", fuelType: "Petrol" });
   const attendant = await prisma.employee.findFirst({ where: { stationId: station.id, module: "Fuel" } });
-  await ok("POST", "/shifts", { employeeId: attendant.id, pumpId: petrol.id, price: "190" });
+  await ok("POST", "/shifts", { employeeId: attendant.id, pumpIds: [petrol.id] });
   const columns = JSON.stringify({ fuel: ["Pump", "Net (KES)"], sales: ["Date"] });
   const saved = await ok("POST", "/report", { type: "custom", from: day, to: day, fuelType: "Petrol", columns, period: "today" });
   assert.ok(saved.snapshot.shifts.length >= 1);
@@ -188,38 +194,88 @@ test("report builder filters by fuel type and saves the chosen columns", async (
   assert.equal(bad.status, 422);
 });
 
-test("a pump with petrol and diesel nozzles reconciles per nozzle and carries meters forward", async () => {
-  const pump = await ok("POST", "/pumps", { name: "Pump C", nozzles: [
-    { name: "N1", fuelType: "Petrol", meter: "1000" }, { name: "N2", fuelType: "Diesel", meter: "5000" }] });
-  assert.equal(pump.fuelType, "Diesel / Petrol");
-  const [petrol, diesel] = pump.nozzles;
+test("one shift covers several pumps, reconciles per nozzle and carries meters forward", async () => {
+  const petrol = await ok("POST", "/pumps", { name: "Pump C", fuelType: "Petrol", nozzleCount: 2, meters: ["1000", "2000"] });
+  const diesel = await ok("POST", "/pumps", { name: "Pump E", fuelType: "Diesel", meters: ["5000"] });
+  const [c1, c2] = petrol.nozzles;
+  const [e1] = diesel.nozzles;
+  assert.deepEqual(petrol.nozzles.map(nozzle => [nozzle.name, nozzle.fuelType]), [["N1", "Petrol"], ["N2", "Petrol"]]);
   const attendant = await ok("POST", "/staff", { name: "Island Attendant", module: "Fuel" });
-  const noPrice = await api("POST", "/shifts", { employeeId: attendant.id, pumpId: pump.id, prices: { Petrol: "200" } });
-  assert.equal(noPrice.status, 422);
-  const gap = await api("POST", "/shifts", { employeeId: attendant.id, pumpId: pump.id, prices: { Petrol: "200", Diesel: "180" },
-    openings: { [petrol.id]: "1003" } });
-  assert.equal(gap.status, 422);
-  const shift = await ok("POST", "/shifts", { employeeId: attendant.id, pumpId: pump.id, prices: { Petrol: "200", Diesel: "180" } });
-  assert.equal(shift.price, null);
-  assert.deepEqual(shift.nozzles.map(line => [line.nozzleName, Number(line.meterOpening), line.price]), [["N1", 1000, 20000], ["N2", 5000, 18000]]);
-  const busy = await api("POST", `/maintain/nozzle/${diesel.id}/remove`, { reason: "Replaced" });
+  const pumpB = await prisma.stationPump.findFirst({ where: { stationId: station.id, name: "Pump B" } });
+  const busy = await api("POST", "/shifts", { employeeId: attendant.id, pumpIds: [petrol.id, pumpB.id] });
   assert.equal(busy.status, 409);
+  assert.match(busy.message, /Pump B is already on Pump Attendant's shift/);
+  const gap = await api("POST", "/shifts", { employeeId: attendant.id, pumpIds: [petrol.id, diesel.id], openings: { [c1.id]: "1003" } });
+  assert.equal(gap.status, 422);
+  const shift = await ok("POST", "/shifts", { employeeId: attendant.id, pumpIds: [diesel.id, petrol.id] });
+  assert.equal(shift.price, null);
+  assert.equal(shift.pumpName, "Pump C, Pump E");
+  assert.deepEqual(shift.nozzles.map(line => [line.pumpName, line.nozzleName, Number(line.meterOpening), line.price]),
+    [["Pump C", "N1", 1000, 19000], ["Pump C", "N2", 2000, 19000], ["Pump E", "N1", 5000, 18000]]);
+  const removing = await api("POST", `/maintain/nozzle/${e1.id}/remove`, { reason: "Replaced" });
+  assert.equal(removing.status, 409);
   const flat = await api("POST", `/shifts/${shift.id}/close`, { closing: "1050", cash: "10000" });
   assert.equal(flat.status, 422);
-  const closed = await ok("POST", `/shifts/${shift.id}/close`, { day, cash: "11800", nozzles: [
-    { nozzleId: petrol.id, closing: "1050" }, { nozzleId: diesel.id, litres: "10" }] });
-  assert.equal(closed.expected, 1180000);
-  assert.equal(closed.millilitres, 60000);
+  const closed = await ok("POST", `/shifts/${shift.id}/close`, { day, cash: "13200", nozzles: [
+    { nozzleId: c1.id, closing: "1050" }, { nozzleId: c2.id, litres: "10" }, { nozzleId: e1.id, closing: "5010" }] });
+  assert.equal(closed.expected, 1320000);
+  assert.equal(closed.millilitres, 70000);
   assert.ok(closed.reconciledAt);
-  const meters = await prisma.pumpNozzle.findMany({ where: { pumpId: pump.id }, orderBy: { name: "asc" } });
-  assert.deepEqual(meters.map(nozzle => Number(nozzle.lastMeter)), [1050, 5010]);
+  const meters = await prisma.pumpNozzle.findMany({ where: { pumpId: { in: [petrol.id, diesel.id] } }, include: { pump: true } });
+  assert.deepEqual(meters.map(nozzle => `${nozzle.pump.name} ${nozzle.name} ${Number(nozzle.lastMeter)}`).sort(),
+    ["Pump C N1 1050", "Pump C N2 2010", "Pump E N1 5010"]);
   const closeout = await prisma.stationFuelCloseout.findFirst({ where: { shiftId: shift.id } });
-  assert.equal(closeout.nozzles.length, 2);
-  const next = await ok("POST", "/shifts", { employeeId: attendant.id, pumpId: pump.id, prices: { Petrol: "200", Diesel: "180" },
-    openings: { [diesel.id]: "5012" }, gapNote: "Meter test after calibration" });
+  assert.equal(closeout.nozzles.length, 3);
+  const listed = await ok("GET", `/fuel-sales?from=${day}&to=${day}&pumpId=${diesel.id}`);
+  assert.ok(JSON.stringify(listed).includes(shift.id));
+  const next = await ok("POST", "/shifts", { employeeId: attendant.id, pumpIds: [petrol.id],
+    openings: { [c2.id]: "2012" }, gapNote: "Meter test after calibration" });
   assert.equal(next.nozzles.find(line => line.nozzleName === "N2").gapNote, "Meter test after calibration");
   const diesels = await ok("GET", `/report?type=custom&from=${day}&to=${day}&fuelType=Diesel`);
   assert.ok(diesels.shifts.some(row => row.id === shift.id));
+});
+
+test("a new price applies to shifts opened after it", async () => {
+  await ok("POST", "/fuel-prices", { prices: { Diesel: "185.50" }, note: "Monthly review" });
+  const prices = await ok("GET", "/fuel-prices");
+  assert.equal(prices.current.find(row => row.fuelType === "Diesel").price, 18550);
+  assert.equal(prices.history.length, 3);
+  const pump = await prisma.stationPump.findFirst({ where: { stationId: station.id, name: "Pump E" } });
+  const attendant = await prisma.employee.findFirst({ where: { stationId: station.id, name: "Island Attendant" } });
+  const shift = await ok("POST", "/shifts", { employeeId: attendant.id, pumpIds: [pump.id] });
+  assert.equal(shift.nozzles[0].price, 18550);
+  const old = await prisma.stationFuelShiftNozzle.findFirst({ where: { pumpId: pump.id, shiftId: { not: shift.id } } });
+  assert.equal(old.price, 18000);
+});
+
+test("a per-litre price discount is kept on the shift and taken off at closing", async () => {
+  const tooBig = await api("POST", "/fuel-prices", { prices: { Petrol: "190" }, discounts: { Petrol: "190" } });
+  assert.equal(tooBig.status, 422);
+  assert.equal((await ok("POST", "/fuel-prices", { prices: { Petrol: "190" }, discounts: { Petrol: "2" } })).changed, 1);
+  const pump = await ok("POST", "/pumps", { name: "Pump G", fuelType: "Petrol", meters: ["100"] });
+  const attendant = await ok("POST", "/staff", { name: "Discount Attendant", module: "Fuel" });
+  const shift = await ok("POST", "/shifts", { employeeId: attendant.id, pumpIds: [pump.id] });
+  assert.deepEqual([shift.nozzles[0].price, shift.nozzles[0].discount], [19000, 200]);
+  const closed = await ok("POST", `/shifts/${shift.id}/close`, { day, cash: "1880", nozzles: [{ nozzleId: pump.nozzles[0].id, closing: "110" }] });
+  assert.equal(closed.expected, 190000);
+  assert.equal(closed.discount, 2000);
+  assert.ok(closed.reconciledAt);
+});
+
+test("a fleet client's per-litre discount comes off fuel invoices and balances the shift", async () => {
+  const client = await ok("POST", "/ledger/clients", { name: "Haulage Ltd", discount: "3" });
+  assert.equal(client.discount, 300);
+  const pump = await prisma.stationPump.findFirst({ where: { stationId: station.id, name: "Pump G" } });
+  const attendant = await prisma.employee.findFirst({ where: { stationId: station.id, name: "Discount Attendant" } });
+  const shift = await ok("POST", "/shifts", { employeeId: attendant.id, pumpIds: [pump.id] });
+  const invoice = await ok("POST", "/ledger/invoices", { clientCode: client.code, shiftId: shift.id, fuelType: "Petrol", litres: "20",
+    description: "Truck KDA 001A", day });
+  assert.deepEqual([invoice.gross, invoice.fleetDiscount, invoice.discount, invoice.total], [376000, 6000, 6000, 370000]);
+  await ok("POST", `/maintain/client/${client.id}/edit`, { name: client.name, discount: "4.5" });
+  assert.equal((await prisma.fleetClient.findUnique({ where: { id: client.id } })).discount, 450);
+  const closed = await ok("POST", `/shifts/${shift.id}/close`, { day, cash: "0", nozzles: [{ nozzleId: shift.nozzles[0].nozzleId, closing: "130" }] });
+  assert.equal(closed.discount, 10000);
+  assert.ok(closed.reconciledAt);
 });
 
 test("daily readings on a multi-nozzle pump name the nozzle", async () => {
@@ -229,28 +285,31 @@ test("daily readings on a multi-nozzle pump name the nozzle", async () => {
   assert.equal(Number(reading.litres), 50);
 });
 
-test("closeout CSV takes one row per nozzle for a multi-nozzle shift", async () => {
-  const shift = await prisma.stationFuelShift.findFirst({ where: { pumpName: "Pump C", reconciledAt: null, voidedAt: null } });
-  const mixed = await api("POST", "/ledger/closeouts/import", { csv: `shiftId,nozzle,day,closing,litres,cash\n${shift.id},N1,${day},1060,,2000\n${shift.id},N2,${day},,5,1` });
-  assert.equal(mixed.status, 422);
-  const csv = `shiftId,nozzle,day,closing,litres,cash\n${shift.id},N1,${day},1060,,2900\n${shift.id},N2,,,5,`;
-  const result = await ok("POST", "/ledger/closeouts/import", { csv });
-  assert.equal(result.reconciled, 1);
-  const lines = await prisma.stationFuelShiftNozzle.findMany({ where: { shiftId: shift.id }, orderBy: { nozzleName: "asc" } });
-  assert.deepEqual(lines.map(line => line.millilitres), [10000, 5000]);
+test("editing a pump adds nozzles and changes its fuel only when no shift is open", async () => {
+  const pumpC = await prisma.stationPump.findFirst({ where: { stationId: station.id, name: "Pump C" } });
+  const blocked = await api("POST", `/pumps/${pumpC.id}/settings`, { name: "Pump C", fuelType: "Petrol", addMeters: ["300"] });
+  assert.equal(blocked.status, 409);
+  const renamed = await ok("POST", `/pumps/${pumpC.id}/settings`, { name: "Pump C1", fuelType: "Petrol" });
+  assert.equal(renamed.name, "Pump C1");
+  const pump = await ok("POST", "/pumps", { name: "Pump F", fuelType: "Kerosene" });
+  const edited = await ok("POST", `/pumps/${pump.id}/settings`, { name: "Pump F", fuelType: "Diesel", addMeters: ["10", ""] });
+  assert.deepEqual(edited.nozzles.map(nozzle => [nozzle.name, nozzle.fuelType, nozzle.lastMeter === null ? null : Number(nozzle.lastMeter)]),
+    [["N1", "Diesel", null], ["N2", "Diesel", 10], ["N3", "Diesel", null]]);
+  const tooMany = await api("POST", `/pumps/${pump.id}/settings`, { name: "Pump F", fuelType: "Diesel", addMeters: Array(10).fill("") });
+  assert.equal(tooMany.status, 422);
 });
 
 test("removed pumps and nozzles free their names for reuse", async () => {
-  const pump = await ok("POST", "/pumps", { name: "Pump D", nozzles: [{ name: "N1", fuelType: "Petrol" }, { name: "N2", fuelType: "Diesel" }] });
+  const pump = await ok("POST", "/pumps", { name: "Pump D", fuelType: "Petrol", nozzleCount: 2 });
   const n2 = pump.nozzles.find(nozzle => nozzle.name === "N2");
   await ok("POST", `/maintain/nozzle/${n2.id}/remove`, { reason: "Hose replaced" });
-  const again = await ok("POST", `/pumps/${pump.id}/nozzles`, { name: "N2", fuelType: "Kerosene" });
-  await ok("POST", `/maintain/nozzle/${again.id}/remove`, { reason: "Wrong fuel" });
+  const again = (await ok("POST", `/pumps/${pump.id}/settings`, { name: "Pump D", fuelType: "Petrol", addMeters: [""] }))
+    .nozzles.find(nozzle => nozzle.name === "N2");
+  await ok("POST", `/maintain/nozzle/${again.id}/remove`, { reason: "Wrong hose" });
   const removed = await prisma.pumpNozzle.findMany({ where: { pumpId: pump.id, archivedAt: { not: null } }, orderBy: { createdAt: "asc" } });
   assert.equal(removed.length, 2);
   assert.match(removed[0].name, /^N2 \(removed \d{1,2} \w{3} \d{4}\)$/);
   assert.match(removed[1].name, /^N2 \(removed .+, #\w{4}\)$/);
-  assert.equal((await prisma.stationPump.findUnique({ where: { id: pump.id } })).fuelType, "Petrol");
   await ok("POST", `/maintain/pump/${pump.id}/remove`, { reason: "Dispenser retired" });
   await ok("POST", "/pumps", { name: "Pump D", fuelType: "Diesel" });
 });
