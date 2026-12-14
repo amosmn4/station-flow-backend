@@ -4,11 +4,13 @@ const { createHash } = require("node:crypto");
 const prisma = require("../config/prisma");
 const { generateAccessToken, generateRefreshToken, verifyRefreshToken } = require("../utils/jwt");
 const { config } = require("../config/env");
+const { passwordProblem } = require("../utils/passwordPolicy");
 
 const LOGIN_MAX_ATTEMPTS = 5;
 const LOCKOUT_MINUTES = 15;
 const REFRESH_REUSE_GRACE_MS = 10_000;
-const ABSOLUTE_SESSION_MAX_MS = 30 * 86400000;
+let dummyHash;
+const unknownUserDelay = password => bcrypt.compare(password, dummyHash ??= bcrypt.hashSync("unused-placeholder", config.bcryptRounds));
 
 function buildUserResponse(user) {
   return { id: user.id, name: user.name, email: user.email, activeRole: user.activeRole, hasPin: !!user.pinHash };
@@ -27,7 +29,7 @@ function setRefreshCookie(res, token) {
     httpOnly: true,
     secure: config.isProd,
     sameSite: config.isProd ? "strict" : "lax",
-    maxAge: 7 * 24 * 60 * 60 * 1000,
+    maxAge: config.session.maxMs,
     path: "/api/v1/auth",
   });
 }
@@ -43,7 +45,7 @@ async function issueRefreshToken(user, req, sessionCreatedAt) {
     data: {
       userId,
       tokenHash: hashToken(raw),
-      expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
+      expiresAt: new Date((sessionCreatedAt?.getTime() ?? Date.now()) + config.session.maxMs),
       sessionCreatedAt: sessionCreatedAt || new Date(),
       ipAddress: req.ip,
       userAgent: req.headers["user-agent"] || "",
@@ -77,7 +79,7 @@ async function login(req, res, next) {
 
     const user = await prisma.user.findUnique({ where: { email } });
     if (!user) {
-      // Generic message — don't reveal whether email exists
+      await unknownUserDelay(password);
       return res.status(401).json({ success: false, message: "Invalid email or password" });
     }
 
@@ -162,22 +164,16 @@ async function completeLogin(user, req, res, auditAction, auditDetail) {
 
 async function logout(req, res, next) {
   try {
-    const userId    = req.user?.sub;
-    const rawToken  = req.cookies?.refresh_token;
-
-    if (userId) {
-      if (rawToken) {
-        await prisma.refreshToken.updateMany({
-          where: { userId, tokenHash: hashToken(rawToken), revoked: false },
-          data: { revoked: true },
-        });
-      } else {
-        await prisma.refreshToken.updateMany({
-          where: { userId, revoked: false },
-          data: { revoked: true },
-        });
-      }
-      await writeAudit(userId, "auth.logout", "session", "User logged out", req);
+    const rawToken = req.cookies?.refresh_token;
+    const record = rawToken ? await prisma.refreshToken.findUnique({ where: { tokenHash: hashToken(rawToken) } }) : null;
+    if (record) {
+      await prisma.refreshToken.updateMany({
+        where: { userId: record.userId, sessionCreatedAt: record.sessionCreatedAt, revoked: false },
+        data: { revoked: true },
+      });
+      const idle = req.body?.reason === "idle";
+      await writeAudit(record.userId, idle ? "auth.logout.idle" : "auth.logout", "session",
+        idle ? "Signed out automatically after inactivity" : "User logged out", req);
     }
 
     clearRefreshCookie(res);
@@ -185,6 +181,18 @@ async function logout(req, res, next) {
   } catch (err) {
     next(err);
   }
+}
+
+function sessionEnd(record) {
+  if (Date.now() - record.sessionCreatedAt.getTime() > config.session.maxMs) {
+    return { code: "SESSION_MAX_AGE", message: "Your session has reached its time limit. Sign in again.",
+      audit: "Session passed the maximum length and was ended" };
+  }
+  if (!record.rotatedAt && Date.now() - record.createdAt.getTime() > config.session.idleMs) {
+    return { code: "SESSION_IDLE", message: "You were signed out after a period of inactivity. Sign in again.",
+      audit: "Session ended after the idle limit" };
+  }
+  return null;
 }
 
 async function refresh(req, res, next) {
@@ -236,17 +244,15 @@ async function refresh(req, res, next) {
       });
     }
 
-    if (Date.now() - existingRecord.sessionCreatedAt.getTime() > ABSOLUTE_SESSION_MAX_MS) {
+    const ended = sessionEnd(existingRecord);
+    if (ended) {
       await prisma.refreshToken.updateMany({
-        where: { userId: existingRecord.userId },
+        where: { userId: existingRecord.userId, sessionCreatedAt: existingRecord.sessionCreatedAt },
         data: { revoked: true },
       });
       clearRefreshCookie(res);
-      await writeAudit(existingRecord.userId, "auth.refresh.max_age", "security",
-        "Session exceeded absolute lifetime cap — all sessions on this chain revoked", req);
-      return res.status(401).json({
-        success: false, message: "Your session has expired for security. Please log in again.", code: "SESSION_MAX_AGE",
-      });
+      await writeAudit(existingRecord.userId, `auth.refresh.${ended.code === "SESSION_IDLE" ? "idle" : "max_age"}`, "security", ended.audit, req);
+      return res.status(401).json({ success: false, message: ended.message, code: ended.code });
     }
 
     let payload;
@@ -328,9 +334,8 @@ async function acceptInvite(req, res, next) {
     if (typeof token !== "string" || typeof password !== "string" || !/^[a-f0-9]{64}$/.test(token)) {
       return res.status(422).json({ success: false, message: "Token and password are required." });
     }
-    if (password.length < 8 || Buffer.byteLength(password) > 72 || !/(?=.*[a-z])(?=.*[A-Z])(?=.*\d)/.test(password)) {
-      return res.status(422).json({ success: false, message: "Use 8 or more characters with uppercase, lowercase and a number, up to 72 bytes." });
-    }
+    const weakPassword = passwordProblem(password);
+    if (weakPassword) return res.status(422).json({ success: false, message: weakPassword });
 
     const user = await prisma.user.findFirst({
       where: {
@@ -460,6 +465,8 @@ async function checkSession(req, res) {
   if (!record || record.userId !== req.user.sub || record.revoked || record.expiresAt < new Date()) {
     return res.status(401).json({ success: false, message: "Session has been revoked", code: "SESSION_REVOKED" });
   }
+  const ended = sessionEnd(record);
+  if (ended) return res.status(401).json({ success: false, message: ended.message, code: ended.code });
   res.json({ success: true });
 }
 

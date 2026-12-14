@@ -187,3 +187,111 @@ test("report builder filters by fuel type and saves the chosen columns", async (
   const bad = await api("POST", "/report", { type: "custom", fuelType: "Jet fuel" });
   assert.equal(bad.status, 422);
 });
+
+test("a pump with petrol and diesel nozzles reconciles per nozzle and carries meters forward", async () => {
+  const pump = await ok("POST", "/pumps", { name: "Pump C", nozzles: [
+    { name: "N1", fuelType: "Petrol", meter: "1000" }, { name: "N2", fuelType: "Diesel", meter: "5000" }] });
+  assert.equal(pump.fuelType, "Diesel / Petrol");
+  const [petrol, diesel] = pump.nozzles;
+  const attendant = await ok("POST", "/staff", { name: "Island Attendant", module: "Fuel" });
+  const noPrice = await api("POST", "/shifts", { employeeId: attendant.id, pumpId: pump.id, prices: { Petrol: "200" } });
+  assert.equal(noPrice.status, 422);
+  const gap = await api("POST", "/shifts", { employeeId: attendant.id, pumpId: pump.id, prices: { Petrol: "200", Diesel: "180" },
+    openings: { [petrol.id]: "1003" } });
+  assert.equal(gap.status, 422);
+  const shift = await ok("POST", "/shifts", { employeeId: attendant.id, pumpId: pump.id, prices: { Petrol: "200", Diesel: "180" } });
+  assert.equal(shift.price, null);
+  assert.deepEqual(shift.nozzles.map(line => [line.nozzleName, Number(line.meterOpening), line.price]), [["N1", 1000, 20000], ["N2", 5000, 18000]]);
+  const busy = await api("POST", `/maintain/nozzle/${diesel.id}/remove`, { reason: "Replaced" });
+  assert.equal(busy.status, 409);
+  const flat = await api("POST", `/shifts/${shift.id}/close`, { closing: "1050", cash: "10000" });
+  assert.equal(flat.status, 422);
+  const closed = await ok("POST", `/shifts/${shift.id}/close`, { day, cash: "11800", nozzles: [
+    { nozzleId: petrol.id, closing: "1050" }, { nozzleId: diesel.id, litres: "10" }] });
+  assert.equal(closed.expected, 1180000);
+  assert.equal(closed.millilitres, 60000);
+  assert.ok(closed.reconciledAt);
+  const meters = await prisma.pumpNozzle.findMany({ where: { pumpId: pump.id }, orderBy: { name: "asc" } });
+  assert.deepEqual(meters.map(nozzle => Number(nozzle.lastMeter)), [1050, 5010]);
+  const closeout = await prisma.stationFuelCloseout.findFirst({ where: { shiftId: shift.id } });
+  assert.equal(closeout.nozzles.length, 2);
+  const next = await ok("POST", "/shifts", { employeeId: attendant.id, pumpId: pump.id, prices: { Petrol: "200", Diesel: "180" },
+    openings: { [diesel.id]: "5012" }, gapNote: "Meter test after calibration" });
+  assert.equal(next.nozzles.find(line => line.nozzleName === "N2").gapNote, "Meter test after calibration");
+  const diesels = await ok("GET", `/report?type=custom&from=${day}&to=${day}&fuelType=Diesel`);
+  assert.ok(diesels.shifts.some(row => row.id === shift.id));
+});
+
+test("daily readings on a multi-nozzle pump name the nozzle", async () => {
+  const missing = await api("POST", "/ledger/pumps", { pump: "Pump C", day, opening: "1050", closing: "1100" });
+  assert.equal(missing.status, 422);
+  const reading = await ok("POST", "/ledger/pumps", { pump: "Pump C", nozzle: "N1", day, opening: "1050", closing: "1100" });
+  assert.equal(Number(reading.litres), 50);
+});
+
+test("closeout CSV takes one row per nozzle for a multi-nozzle shift", async () => {
+  const shift = await prisma.stationFuelShift.findFirst({ where: { pumpName: "Pump C", reconciledAt: null, voidedAt: null } });
+  const mixed = await api("POST", "/ledger/closeouts/import", { csv: `shiftId,nozzle,day,closing,litres,cash\n${shift.id},N1,${day},1060,,2000\n${shift.id},N2,${day},,5,1` });
+  assert.equal(mixed.status, 422);
+  const csv = `shiftId,nozzle,day,closing,litres,cash\n${shift.id},N1,${day},1060,,2900\n${shift.id},N2,,,5,`;
+  const result = await ok("POST", "/ledger/closeouts/import", { csv });
+  assert.equal(result.reconciled, 1);
+  const lines = await prisma.stationFuelShiftNozzle.findMany({ where: { shiftId: shift.id }, orderBy: { nozzleName: "asc" } });
+  assert.deepEqual(lines.map(line => line.millilitres), [10000, 5000]);
+});
+
+test("removed pumps and nozzles free their names for reuse", async () => {
+  const pump = await ok("POST", "/pumps", { name: "Pump D", nozzles: [{ name: "N1", fuelType: "Petrol" }, { name: "N2", fuelType: "Diesel" }] });
+  const n2 = pump.nozzles.find(nozzle => nozzle.name === "N2");
+  await ok("POST", `/maintain/nozzle/${n2.id}/remove`, { reason: "Hose replaced" });
+  const again = await ok("POST", `/pumps/${pump.id}/nozzles`, { name: "N2", fuelType: "Kerosene" });
+  await ok("POST", `/maintain/nozzle/${again.id}/remove`, { reason: "Wrong fuel" });
+  const removed = await prisma.pumpNozzle.findMany({ where: { pumpId: pump.id, archivedAt: { not: null } }, orderBy: { createdAt: "asc" } });
+  assert.equal(removed.length, 2);
+  assert.match(removed[0].name, /^N2 \(removed \d{1,2} \w{3} \d{4}\)$/);
+  assert.match(removed[1].name, /^N2 \(removed .+, #\w{4}\)$/);
+  assert.equal((await prisma.stationPump.findUnique({ where: { id: pump.id } })).fuelType, "Petrol");
+  await ok("POST", `/maintain/pump/${pump.id}/remove`, { reason: "Dispenser retired" });
+  await ok("POST", "/pumps", { name: "Pump D", fuelType: "Diesel" });
+});
+
+async function signIn(email, password) {
+  const response = await fetch(`${base}/api/v1/auth/login`, { method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email, password }) });
+  assert.equal(response.status, 200);
+  return response.headers.getSetCookie().find(value => value.startsWith("refresh_token=")).split(";")[0];
+}
+const authPost = (path, cookie, body) => fetch(`${base}/api/v1/auth/${path}`, { method: "POST",
+  headers: { "Content-Type": "application/json", Cookie: cookie }, body: body ? JSON.stringify(body) : undefined });
+
+test("weak manager passwords are refused", async () => {
+  for (const password of ["short1", "password123", "onlyletters", "testmanager2026"]) {
+    const result = await api("POST", "/managers/create", { name: "Weak", email: "testmanager@test.local", password });
+    assert.equal(result.status, 422, password);
+  }
+});
+
+test("sessions end after the idle limit and the maximum length", async () => {
+  const bcrypt = require("bcryptjs");
+  await prisma.user.create({ data: { name: "Session Manager", email: "session@test.local", activeRole: "Manager",
+    homeLocation: station.id, password: await bcrypt.hash("Forecourt42x", 4) } });
+  const fresh = await signIn("session@test.local", "Forecourt42x");
+  assert.equal((await authPost("refresh", fresh)).status, 200);
+
+  const idle = await signIn("session@test.local", "Forecourt42x");
+  const idleHash = require("node:crypto").createHash("sha256").update(decodeURIComponent(idle.split("=")[1])).digest("hex");
+  await prisma.refreshToken.update({ where: { tokenHash: idleHash }, data: { createdAt: new Date(Date.now() - 181 * 60000) } });
+  const idleResult = await authPost("refresh", idle);
+  assert.equal(idleResult.status, 401);
+  assert.equal((await idleResult.json()).code, "SESSION_IDLE");
+
+  const old = await signIn("session@test.local", "Forecourt42x");
+  const oldHash = require("node:crypto").createHash("sha256").update(decodeURIComponent(old.split("=")[1])).digest("hex");
+  await prisma.refreshToken.update({ where: { tokenHash: oldHash }, data: { sessionCreatedAt: new Date(Date.now() - 13 * 3600000) } });
+  assert.equal((await (await authPost("refresh", old)).json()).code, "SESSION_MAX_AGE");
+
+  const leaving = await signIn("session@test.local", "Forecourt42x");
+  assert.equal((await authPost("logout", leaving, { reason: "idle" })).status, 200);
+  assert.equal((await authPost("refresh", leaving)).status, 401);
+  assert.ok(await prisma.auditLog.findFirst({ where: { action: "auth.logout.idle" } }));
+});

@@ -26,6 +26,7 @@ model Station {
   fleetPayments FleetPayment[]
   dailyReadings DailyPumpReading[]
   tankReadings  FuelTankReading[]
+  nozzles       PumpNozzle[]
   id            String               @id @default(cuid())
   name          String
   city          String?
@@ -126,6 +127,7 @@ model StationPump {
   archivedAt    DateTime?
   dailyReadings DailyPumpReading[]
   assignments   StaffPumpAssignment[]
+  nozzles       PumpNozzle[]
   station       Station               @relation(fields: [stationId], references: [id])
   shifts        StationFuelShift[]
   id            String                @id @default(cuid())
@@ -138,28 +140,29 @@ model StationPump {
 
 model StationFuelShift {
   voidedAt     DateTime?
-  discount     Int                   @default(0)
-  card         Int                   @default(0)
-  credit       Int                   @default(0)
+  discount     Int                      @default(0)
+  card         Int                      @default(0)
+  credit       Int                      @default(0)
   submittedAt  DateTime?
   saleDay      String?
-  meterOpening Decimal?              @db.Decimal(14, 3)
-  meterClosing Decimal?              @db.Decimal(14, 3)
+  meterOpening Decimal?                 @db.Decimal(14, 3)
+  meterClosing Decimal?                 @db.Decimal(14, 3)
   invoices     FleetInvoice[]
-  station      Station               @relation(fields: [stationId], references: [id])
-  pump         StationPump           @relation(fields: [pumpId], references: [id])
-  employee     Employee              @relation(fields: [employeeId], references: [id])
-  operator     User                  @relation(fields: [openedBy], references: [id])
+  nozzles      StationFuelShiftNozzle[]
+  station      Station                  @relation(fields: [stationId], references: [id])
+  pump         StationPump              @relation(fields: [pumpId], references: [id])
+  employee     Employee                 @relation(fields: [employeeId], references: [id])
+  operator     User                     @relation(fields: [openedBy], references: [id])
   clocks       StationClock[]
-  id           String                @id @default(cuid())
+  id           String                   @id @default(cuid())
   stationId    String
   pumpId       String
   employeeId   String
   pumpName     String
   fuelType     String
   staffName    String
-  price        Int
-  openedAt     DateTime              @default(now())
+  price        Int?
+  openedAt     DateTime                 @default(now())
   plannedEnd   DateTime?
   endedAt      DateTime?
   reconciledAt DateTime?
@@ -172,6 +175,47 @@ model StationFuelShift {
 
   @@index([stationId, reconciledAt])
   @@index([stationId, openedAt])
+  @@index([stationId, endedAt])
+  @@index([stationId, saleDay])
+}
+
+model PumpNozzle {
+  archivedAt    DateTime?
+  station       Station                  @relation(fields: [stationId], references: [id])
+  pump          StationPump              @relation(fields: [pumpId], references: [id])
+  shiftLines    StationFuelShiftNozzle[]
+  dailyReadings DailyPumpReading[]
+  id            String                   @id @default(cuid())
+  stationId     String
+  pumpId        String
+  name          String
+  fuelType      String
+  lastMeter     Decimal?                 @db.Decimal(14, 3)
+  createdAt     DateTime                 @default(now())
+
+  @@unique([pumpId, name])
+  @@index([stationId])
+}
+
+// One line per nozzle on a pump shift. Prices and meters are captured per nozzle.
+model StationFuelShiftNozzle {
+  shift           StationFuelShift @relation(fields: [shiftId], references: [id], onDelete: Cascade)
+  nozzle          PumpNozzle       @relation(fields: [nozzleId], references: [id])
+  id              String           @id @default(cuid())
+  shiftId         String
+  nozzleId        String
+  nozzleName      String
+  fuelType        String
+  price           Int
+  expectedOpening Decimal?         @db.Decimal(14, 3)
+  meterOpening    Decimal?         @db.Decimal(14, 3)
+  meterClosing    Decimal?         @db.Decimal(14, 3)
+  millilitres     Int?
+  expected        Int?
+  gapNote         String?          @db.VarChar(300)
+
+  @@unique([shiftId, nozzleId])
+  @@index([nozzleId])
 }
 
 model StationFuelCloseout {
@@ -181,6 +225,7 @@ model StationFuelCloseout {
   saleDay      String?
   meterOpening Decimal? @db.Decimal(14, 3)
   meterClosing Decimal? @db.Decimal(14, 3)
+  nozzles      Json?
   operator     User     @relation(fields: [recordedBy], references: [id])
   id           String   @id @default(cuid())
   shiftId      String
@@ -337,9 +382,11 @@ model DailyPumpReading {
   station    Station     @relation(fields: [stationId], references: [id])
   operator   User        @relation(fields: [recordedBy], references: [id])
   pump       StationPump @relation(fields: [pumpId], references: [id])
+  nozzle     PumpNozzle? @relation(fields: [nozzleId], references: [id])
   id         String      @id @default(cuid())
   stationId  String
   pumpId     String
+  nozzleId   String?
   day        String
   opening    Decimal     @db.Decimal(14, 3)
   closing    Decimal     @db.Decimal(14, 3)
@@ -347,7 +394,7 @@ model DailyPumpReading {
   recordedBy String
   createdAt  DateTime    @default(now())
 
-  @@unique([stationId, pumpId, day])
+  @@unique([stationId, nozzleId, day])
   @@index([stationId, day])
   @@index([pumpId])
 }

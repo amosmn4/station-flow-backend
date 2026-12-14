@@ -14,7 +14,13 @@ async function main() {
   await prisma.$connect();
   console.log("[DB] Connected to database");
 
-  server = app.listen(config.port, () => {
+  server = app.listen(config.port, error => {
+    if (error) {
+      console.error(error.code === "EADDRINUSE"
+        ? `[FATAL] Port ${config.port} is already in use. Stop the other API process or set PORT in .env.`
+        : `[FATAL] Could not start the API: ${error.message}`);
+      process.exit(1);
+    }
     console.log(`[API] ISMS backend running on http://localhost:${config.port}`);
     console.log(`[API] Environment: ${config.nodeEnv}`);
   });

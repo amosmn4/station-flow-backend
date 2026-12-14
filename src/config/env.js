@@ -15,6 +15,11 @@ const config = {
 
   bcryptRounds: parseInt(process.env.BCRYPT_ROUNDS || "12", 10),
 
+  session: {
+    idleMs: parseInt(process.env.SESSION_IDLE_MINUTES || "180", 10) * 60000,
+    maxMs: parseInt(process.env.SESSION_MAX_HOURS || "12", 10) * 3600000,
+  },
+
   get isProd() { return this.nodeEnv === "production"; },
   get isDev()  { return this.nodeEnv !== "production"; },
 };
@@ -36,12 +41,15 @@ function validateConfig() {
     throw new Error(`Missing required env vars: ${missing.join(", ")}`);
   }
 
-  // In production, warn loudly if secrets look like development defaults
+  if (!(config.session.idleMs > 0) || !(config.session.maxMs > 0)) {
+    throw new Error("SESSION_IDLE_MINUTES and SESSION_MAX_HOURS must be positive whole numbers.");
+  }
+
   if (config.isProd) {
     const secrets = [process.env.JWT_ACCESS_SECRET, process.env.JWT_REFRESH_SECRET];
-    const weak = secrets.some(s => WEAK_SECRETS.some(w => s && s.toLowerCase().includes(w)));
-    if (weak) {
-      console.error("[SECURITY] WARNING: JWT secrets appear to be development defaults. Rotate them immediately!");
+    const weak = secrets.some(s => s.length < 32 || WEAK_SECRETS.some(w => s.toLowerCase().includes(w)));
+    if (weak || secrets[0] === secrets[1]) {
+      throw new Error("[SECURITY] JWT secrets must be two different random values of at least 32 characters. Generate each with: openssl rand -hex 32");
     }
 
     if (!process.env.CORS_ORIGINS) {

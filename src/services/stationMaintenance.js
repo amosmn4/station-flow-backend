@@ -1,11 +1,19 @@
 "use strict";
 
-function registerMaintenance(router, { stationWrite, requireCondition: ensure, text, send, fuelTypes, staffModules }) {
+const removedDay = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short", year: "numeric", timeZone: "Africa/Nairobi" });
+
+async function releasedName(records, row, scope, now) {
+  const label = `${row.name} (removed ${removedDay.format(now)})`;
+  const taken = await records.findFirst({ where: { ...scope, name: label }, select: { id: true } });
+  return taken ? `${label.slice(0, -1)}, #${row.id.slice(-4)})` : label;
+}
+
+function registerMaintenance(router, { stationWrite, requireCondition: ensure, text, send, staffModules, nozzles }) {
   const prefix = "/stations/:stationId/maintain";
   const adminTypes = ["station", "manager"];
-  const model = { station: "station", manager: "user", staff: "employee", pump: "stationPump", stock: "stationStock", client: "fleetClient",
+  const model = { station: "station", manager: "user", staff: "employee", pump: "stationPump", nozzle: "pumpNozzle", stock: "stationStock", client: "fleetClient",
     shift: "stationFuelShift", transaction: "stationTransaction", invoice: "fleetInvoice", payment: "fleetPayment" };
-  const editable = ["station", "manager", "staff", "pump", "stock", "client"];
+  const editable = ["station", "manager", "staff", "pump", "nozzle", "stock", "client"];
   const financial = ["shift", "transaction", "invoice", "payment"];
   router.post(prefix + "/:kind/:id/:action", async (req, res) => {
     const { kind, id, action } = req.params;
@@ -34,9 +42,11 @@ function registerMaintenance(router, { stationWrite, requireCondition: ensure, t
             await tx.refreshToken.updateMany({ where: { userId: id }, data: { revoked: true } });
           }
         }
-        if (kind === "pump") {
-          ensure(fuelTypes.includes(body.fuelType), "Select a fuel type.");
-          data.fuelType = body.fuelType;
+        if (kind === "nozzle") {
+          Object.assign(data, nozzles.nozzleFields({ ...body, name: data.name }));
+          const changed = data.fuelType !== row.fuelType || (data.lastMeter !== undefined && Number(data.lastMeter) !== Number(row.lastMeter));
+          ensure(!changed || !await nozzles.pumpHasActiveShift(tx, stationId, row.pumpId),
+            "Reconcile this pump's shift before changing the nozzle's fuel type or meter.", 409);
         }
         if (kind === "stock") {
           const unit = text(body.unit, "Unit", 30);
@@ -57,6 +67,7 @@ function registerMaintenance(router, { stationWrite, requireCondition: ensure, t
         }
         if (kind === "client") for (const key of ["email", "phone", "vehicles"]) data[key] = body[key] ? text(body[key], key, 190) : null;
         await records.update({ where: { id }, data });
+        if (kind === "nozzle") await nozzles.syncPumpFuel(tx, row.pumpId);
       }
       if (action === "remove") {
         if (["staff", "pump", "station"].includes(kind)) {
@@ -82,6 +93,9 @@ function registerMaintenance(router, { stationWrite, requireCondition: ensure, t
           ensure(balances.every(invoice => invoice.payments.reduce((sum, payment) => sum + payment.amount, 0) === invoice.total),
             "Settle the client’s outstanding invoices before removing them.", 409);
         }
+        if (kind === "nozzle") ensure(!await nozzles.pumpHasActiveShift(tx, stationId, row.pumpId),
+          "Reconcile this pump's shift before removing a nozzle.", 409);
+        if (kind === "pump") await tx.pumpNozzle.updateMany({ where: { pumpId: id, archivedAt: null }, data: { archivedAt: now } });
         if (kind === "stock") ensure(row.quantity === 0, "Stock must be zero before removing the item.", 409);
         if (kind === "manager" || kind === "station") {
           const managers = kind === "manager" ? [{ id }] : await tx.user.findMany({
@@ -95,7 +109,10 @@ function registerMaintenance(router, { stationWrite, requireCondition: ensure, t
         if (kind === "staff" || kind === "pump") await tx.staffPumpAssignment.deleteMany({
           where: kind === "staff" ? { employeeId: id } : { pumpId: id },
         });
-        if (kind !== "manager") await records.update({ where: { id }, data: { archivedAt: now } });
+        const scope = kind === "pump" ? { stationId } : { pumpId: row.pumpId };
+        const name = ["pump", "nozzle"].includes(kind) ? { name: await releasedName(records, row, scope, now) } : {};
+        if (kind !== "manager") await records.update({ where: { id }, data: { archivedAt: now, ...name } });
+        if (kind === "nozzle") await nozzles.syncPumpFuel(tx, row.pumpId);
       }
       if (action === "void") {
         ensure(!row.workRecordId, "This posting is linked to a module workflow and must stay with its source record.", 409);

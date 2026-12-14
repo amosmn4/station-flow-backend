@@ -7,6 +7,7 @@ const compression  = require("compression");
 const cookieParser = require("cookie-parser");
 const morgan       = require("morgan");
 const rateLimit    = require("express-rate-limit");
+const { randomUUID } = require("node:crypto");
 const { config }   = require("./config/env");
 const routes       = require("./routes");
 const { errorHandler, notFound } = require("./middleware/errorHandler");
@@ -40,10 +41,14 @@ app.use(cors({
   allowedHeaders: ["Content-Type", "Authorization"],
 }));
 
-// ── Body parsing — 3mb limit (base64 branding logos/photos need headroom above
-// raw JSON payloads; still far below the 8mb public CV-upload limit below) ────
-app.use(express.json({ limit: "3mb" }));
-app.use(express.urlencoded({ extended: false, limit: "3mb" }));
+app.use((req, res, next) => {
+  req.id = randomUUID();
+  res.setHeader("X-Request-Id", req.id);
+  next();
+});
+
+app.use(express.json({ limit: "1mb" }));
+app.use(express.urlencoded({ extended: false, limit: "1mb" }));
 app.use(cookieParser());
 
 // ── Global rate limiter — catch-all safety net (200 req/min per IP) ──────────
@@ -58,8 +63,12 @@ const globalLimiter = rateLimit({
 app.use("/api/v1", globalLimiter);
 
 // ── Logging ───────────────────────────────────────────────────────────────────
+morgan.token("id", req => req.id);
+morgan.token("path", req => req.originalUrl.replace(/\/invite\/[^/?]+/, "/invite/[hidden]"));
 if (config.isDev) {
   app.use(morgan("dev"));
+} else if (config.nodeEnv !== "test") {
+  app.use(morgan(":date[iso] :id :remote-addr :method :path :status :res[content-length] :response-time ms"));
 }
 
 // ── Routes ────────────────────────────────────────────────────────────────────

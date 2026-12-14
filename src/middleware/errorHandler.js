@@ -7,6 +7,7 @@ function errorHandler(err, req, res, next) {
 
   // Log everything server-side with request context
   console.error(`[ERROR] ${req.method} ${req.path} — ${err.message}`, {
+    requestId: req.id,
     ip: req.ip,
     userAgent: req.headers["user-agent"],
     userId: req.user?.sub,

@@ -5,15 +5,39 @@ const { nextReference } = require("./references");
 const today = () => new Intl.DateTimeFormat("sv-SE", { timeZone: "Africa/Nairobi" }).format(new Date());
 
 const importFields = {
-  pumps: ["pump", "day", "opening", "closing"],
+  pumps: ["pump", "nozzle", "day", "opening", "closing"],
   tanks: ["tank", "fuelType", "day", "litres", "opening", "received", "dispensed", "note"],
   clients: ["code", "name", "email", "phone", "vehicles"],
   invoices: ["clientCode", "reference", "shiftId", "vehicle", "description", "gross", "discount", "day"],
   payments: ["invoiceReference", "reference", "method", "amount", "day"],
-  closeouts: ["shiftId", "day", "opening", "closing", "litres", "cash", "mpesa", "card", "discount", "note"],
+  closeouts: ["shiftId", "nozzle", "day", "opening", "closing", "litres", "cash", "mpesa", "card", "discount", "note"],
 };
 
-function registerLedgerRoutes(router, { prisma, stationWrite, requireCondition, text, amount, scaled, dayStart, send, fuelTypes, saveReport }) {
+const shiftFields = ["day", "cash", "mpesa", "card", "discount", "note"];
+
+function groupCloseouts(rows, requireCondition) {
+  const shifts = new Map();
+  rows.forEach((row, index) => {
+    const key = row.shiftId || `row-${index}`;
+    if (!shifts.has(key)) shifts.set(key, { index, rows: [] });
+    shifts.get(key).rows.push(row);
+  });
+  return [...shifts.values()].map(({ index, rows: group }) => {
+    if (group.length === 1 && !group[0].nozzle) return { index, row: group[0] };
+    const shared = Object.fromEntries(shiftFields.map(field => {
+      const values = [...new Set(group.map(row => row[field]).filter(Boolean))];
+      requireCondition(values.length <= 1, `CSV record ${index + 1}: rows for one shift have different ${field} values. No rows were saved.`);
+      return [field, values[0]];
+    }));
+    const nozzles = group.map(row => {
+      requireCondition(row.nozzle, `CSV record ${index + 1}: name the nozzle on every row of a multi-nozzle shift. No rows were saved.`);
+      return { nozzle: row.nozzle, opening: row.opening, closing: row.closing, litres: row.litres };
+    });
+    return { index, row: { shiftId: group[0].shiftId, ...shared, nozzles } };
+  });
+}
+
+function registerLedgerRoutes(router, { prisma, stationWrite, requireCondition, text, amount, scaled, dayStart, send, fuelTypes, saveReport, nozzles }) {
   const root = "/stations/:stationId/ledger";
   const optional = (value, label, max) => value ? text(value, label, max) : null;
 
@@ -35,9 +59,10 @@ function registerLedgerRoutes(router, { prisma, stationWrite, requireCondition, 
     const name = text(input.pump, "Pump name");
     const pump = await tx.stationPump.findFirst({ where: { stationId, name, archivedAt: null } });
     requireCondition(pump, "Pump was not found in this station.", 404);
+    const nozzle = await nozzles.readingNozzle(tx, pump, input.nozzle);
     const { meterOpening, meterClosing, millilitres } = meters(input);
     return tx.dailyPumpReading.create({
-      data: { stationId, pumpId: pump.id, day: businessDay(input.day), recordedBy,
+      data: { stationId, pumpId: pump.id, nozzleId: nozzle.id, day: businessDay(input.day), recordedBy,
         opening: meterOpening, closing: meterClosing, litres: millilitres / 1000 },
     });
   }
@@ -117,11 +142,12 @@ function registerLedgerRoutes(router, { prisma, stationWrite, requireCondition, 
     const current = await tx.stationFuelShift.findFirst({ where: { stationId, id: text(input.shiftId, "Shift ID"), voidedAt: null } });
     requireCondition(current, "Shift not found in this station.", 404);
     requireCondition(!current.reconciledAt, "This shift has already been reconciled.", 409);
+    const lines = await nozzles.closeLines(tx, current, input);
     const meterMode = [input.opening, input.closing].some(value => value !== undefined && value !== "");
-    const { millilitres, meterOpening, meterClosing } = meterMode ? meters(input)
-      : { millilitres: scaled(input.litres, 3, "litres dispensed", 100000000), meterOpening: null, meterClosing: null };
+    const { millilitres, meterOpening, meterClosing } = lines ?? (meterMode ? meters(input)
+      : { millilitres: scaled(input.litres, 3, "litres dispensed", 100000000), meterOpening: null, meterClosing: null });
     requireCondition(millilitres <= 100000000, "Litres dispensed exceed the supported amount.");
-    const expected = Math.round(millilitres * current.price / 1000);
+    const expected = lines ? lines.expected : Math.round(millilitres * current.price / 1000);
     requireCondition(expected <= 1000000000, "Expected sales exceed the supported amount.");
     const cash = amount(input.cash || "0", "cash");
     const mpesa = amount(input.mpesa || "0", "M-Pesa");
@@ -143,7 +169,8 @@ function registerLedgerRoutes(router, { prisma, stationWrite, requireCondition, 
       data: { ...values, submittedAt: now, endedAt: reconciled ? (current.endedAt ?? now) : current.endedAt,
         reconciledAt: reconciled ? now : null },
     });
-    await tx.stationFuelCloseout.create({ data: { ...values, shiftId: current.id, recordedBy, note } });
+    await tx.stationFuelCloseout.create({ data: { ...values, shiftId: current.id, recordedBy, note, nozzles: lines?.snapshot } });
+    if (reconciled && lines) await lines.release();
     if (reconciled && !current.endedAt) {
       const remaining = await tx.stationFuelShift.findFirst({
         where: { stationId, employeeId: current.employeeId, endedAt: null, voidedAt: null },
@@ -191,9 +218,10 @@ function registerLedgerRoutes(router, { prisma, stationWrite, requireCondition, 
     const { kind } = req.params;
     requireCondition(Object.hasOwn(writers, kind), "Choose a valid CSV template.", 404);
     const rows = parseCsv(req.body.csv, importFields[kind]);
+    const records = kind === "closeouts" ? groupCloseouts(rows, requireCondition) : rows.map((row, index) => ({ index, row }));
     const result = await stationWrite(req, async (tx, stationId) => {
       let reconciled = 0;
-      for (const [index, row] of rows.entries()) {
+      for (const { index, row } of records) {
         try {
           const saved = await writers[kind](tx, stationId, row, req.operator.id);
           if (kind === "closeouts" && saved.reconciledAt) reconciled++;
@@ -229,7 +257,7 @@ function registerLedgerRoutes(router, { prisma, stationWrite, requireCondition, 
         invoice: { select: { reference: true, shiftId: true, client: { select: { name: true } } } },
       }, orderBy: [{ paidAt: "desc" }, { id: "desc" }] }),
       prisma.dailyPumpReading.findMany({ where: { stationId, day: days }, include: {
-        pump: { select: { name: true, fuelType: true } },
+        pump: { select: { name: true, fuelType: true } }, nozzle: { select: { name: true, fuelType: true } },
       }, orderBy: [{ day: "desc" }, { id: "desc" }] }),
       prisma.fuelTankReading.findMany({ where: { stationId, day: days }, orderBy: [{ day: "desc" }, { id: "desc" }] }),
     ]);
