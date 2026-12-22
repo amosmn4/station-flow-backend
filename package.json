@@ -9,7 +9,8 @@
     "db:generate": "prisma generate",
     "db:migrate": "prisma migrate deploy",
     "admin:create": "node scripts/create-station-admin.js",
-    "test": "node --test --test-concurrency=1 tests/stock.test.js"
+    "system-admin:create": "node scripts/create-station-admin.js",
+    "test": "node --test --test-concurrency=1 tests/stock.test.js tests/fuelStation.test.js tests/access.test.js tests/system.test.js tests/import.test.js"
   },
   "dependencies": {
     "@prisma/client": "6.19.3",

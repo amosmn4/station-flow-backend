@@ -12,6 +12,8 @@ const { authenticate } = require("../middleware/auth");
 const { registerLedgerRoutes } = require("../services/stationLedger");
 const { createNozzleService } = require("../services/pumpNozzles");
 const { createPriceService } = require("../services/fuelPrices");
+const { registerAccess } = require("../services/accessControl");
+const { registerSystem } = require("../services/systemAdmin");
 const router = Router();
 const modules = ["Fuel", "LPG", "Car Wash", "Auto Services", "Water", "Inventory", "Lubricants"];
 const fuelTypes = ["Diesel", "Petrol", "Kerosene"];
@@ -60,18 +62,30 @@ const lineOrder = { orderBy: [{ pumpName: "asc" }, { nozzleName: "asc" }] };
 router.use(authenticate, async (req, res, next) => {
   const user = req.account;
   requireCondition(user?.status === "Active", "This account is unavailable.", 403);
-  const admin = user.activeRole === "Admin";
-  requireCondition(admin || (user.activeRole === "Manager" && user.homeLocation),
-    "Station access is restricted to administrators and assigned station managers.", 403);
   if (req.method === "POST") {
     requireCondition(req.body && typeof req.body === "object" && !Array.isArray(req.body),
       "Send the form as a JSON object.");
   }
   req.operator = user;
+  req.system = user.activeRole === "SystemAdmin";
+  if (req.system) {
+    requireCondition(req.path.startsWith("/system") || req.path === "/access", "The system admin manages businesses and their owners only.", 403);
+    return next();
+  }
+  const admin = user.activeRole === "Admin";
+  requireCondition(user.businessId, "Your account is not linked to a business. Contact Station Flow support.", 403);
+  const business = await prisma.business.findUnique({ where: { id: user.businessId } });
+  requireCondition(business?.status === "Active", "This business account is suspended. Contact Station Flow support.", 403);
+  requireCondition(admin || (user.activeRole === "Manager" && (user.homeLocation || user.allStations)),
+    "Your account is not assigned to a station yet. Ask the business owner.", 403);
   req.admin = admin;
-  req.stationScope = admin ? { archivedAt: null } : { id: user.homeLocation, archivedAt: null };
+  req.business = business;
+  req.stationScope = admin || user.allStations ? { businessId: business.id, archivedAt: null } : { id: user.homeLocation, businessId: business.id, archivedAt: null };
   next();
 });
+
+const access = registerAccess(router, { prisma, requireCondition, text, send, sendNotice: sendManagerNotice, passwordProblem, bcryptRounds: config.bcryptRounds });
+registerSystem(router, { prisma, requireCondition, text, send, sendNotice: sendManagerNotice, passwordProblem, bcryptRounds: config.bcryptRounds, seedRoles: access.seedRoles });
 
 router.get("/stations", async (req, res) => {
   const stations = await prisma.station.findMany({
@@ -86,11 +100,11 @@ router.get("/stations", async (req, res) => {
 });
 
 router.post("/stations", async (req, res) => {
-  requireCondition(req.admin, "Only an administrator can register a station.", 403);
+  requireCondition(req.admin, "Only the business owner can register a station.", 403);
   const name = text(req.body.name, "Station name");
   const city = req.body.city ? text(req.body.city, "Town") : null;
   send(res, await prisma.station.create({
-    data: { name, city }, select: stationFields,
+    data: { name, city, businessId: req.business.id }, select: stationFields,
   }), 201);
 });
 
@@ -101,7 +115,7 @@ router.use("/stations/:stationId", async (req, res, next) => {
   });
   requireCondition(station, "Station not found.", 404);
   req.station = station;
-  next();
+  await access.guard(req, res, next);
 });
 
 // Every operational write locks its station row before checking or updating state.
@@ -131,7 +145,7 @@ router.post("/stations/:stationId/managers", async (req, res) => {
       return;
     }
     await tx.user.create({
-      data: { name, email, status: "Pending", activeRole: "Manager", homeLocation: stationId, ...invite },
+      data: { name, email, status: "Pending", activeRole: "Manager", homeLocation: stationId, businessId: req.business.id, ...invite },
     });
   });
   send(res, { token }, 201);
@@ -150,7 +164,7 @@ router.post("/stations/:stationId/managers/create", async (req, res) => {
   requireCondition(/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email), "Enter a valid email address.");
   const password = await managerPassword(req.body.password, email);
   const manager = await stationWrite(req, (tx, stationId) => tx.user.create({
-    data: { name, email, password, activeRole: "Manager", homeLocation: stationId },
+    data: { name, email, password, activeRole: "Manager", homeLocation: stationId, businessId: req.business.id },
     select: { id: true, name: true, email: true },
   }));
   send(res, { manager, emailStatus: await sendManagerNotice(manager, false) }, 201);
@@ -285,6 +299,7 @@ router.post("/stations/:stationId/shifts", async (req, res) => {
       where: { stationId, voidedAt: null, reconciledAt: null, OR: [{ submittedAt: { not: null } }, { endedAt: { not: null } }] },
     });
     requireCondition(!pending, `Resolve the variance on ${pending?.pumpName || "the previous shift"} before opening a new shift.`, 409);
+    requireCondition(!await tx.stationShift.count({ where: { stationId, closedAt: null } }), "A station shift is open. Use Close shift instead.", 409);
     const busy = await tx.stationFuelShift.findFirst({
       where: { stationId, voidedAt: null, endedAt: null, OR: ids.map(id => nozzles.pumpScope(id)) },
       select: { pumpName: true, staffName: true },
@@ -312,6 +327,7 @@ router.post("/stations/:stationId/shifts", async (req, res) => {
 });
 
 registerLedgerRoutes(router, { prisma, stationWrite, requireCondition, text, amount, scaled, dayStart, send, fuelTypes, saveReport, nozzles });
+require("../services/fuelStation").registerFuelStation(router, { prisma, stationWrite, requireCondition, text, scaled, amount, dayStart, send, fuelTypes, prices });
 
 const { registerStationWork } = require("../services/stationWork");
 const catalogueFields = registerStationWork(router, { prisma, stationWrite, requireCondition, text, scaled, amount, dayStart, send });

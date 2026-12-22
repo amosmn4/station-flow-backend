@@ -54,7 +54,8 @@ function createNozzleService({ requireCondition: ensure, text, scaled, fuelTypes
   }
 
   async function pumpHasActiveShift(tx, stationId, pumpId) {
-    return Boolean(await tx.stationFuelShift.count({ where: { stationId, voidedAt: null, reconciledAt: null, ...pumpScope(pumpId) } }));
+    return Boolean(await tx.stationFuelShift.count({ where: { stationId, voidedAt: null, reconciledAt: null, ...pumpScope(pumpId) } }) ||
+      await tx.stationShiftNozzle.count({ where: { pumpId, shift: { stationId, closedAt: null } } }));
   }
 
   async function openLines(tx, pumps, body, prices) {

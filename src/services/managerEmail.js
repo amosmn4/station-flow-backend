@@ -18,10 +18,10 @@ async function sendManagerNotice({ email, name }, reset) {
       subject: reset ? "Station Flow password reset" : "Your Station Flow account",
       text: [
         `Hello ${name},`,
-        reset ? "Your administrator reset your Station Flow password." : "Your station manager account is ready.",
+        reset ? "Your Station Flow password was reset by the business owner." : "Your Station Flow account is ready.",
         `Sign in: ${config.frontendUrl.replace(/\/$/, "")}/login`,
         `Email: ${email}`,
-        "Your administrator will share your password with you privately.",
+        "The business owner will share your password with you privately.",
       ].join("\n\n"),
     });
     return "sent";

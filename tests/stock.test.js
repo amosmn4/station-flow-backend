@@ -13,7 +13,7 @@ const prisma = require("../src/config/prisma");
 const app = require("../src/server");
 const { generateAccessToken } = require("../src/utils/jwt");
 
-let server, base, token, station;
+let server, base, token, station, business;
 const day = new Intl.DateTimeFormat("sv-SE", { timeZone: "Africa/Nairobi" }).format(new Date());
 
 async function api(method, path, body) {
@@ -37,8 +37,9 @@ test.before(async () => {
   await prisma.$executeRawUnsafe("SET FOREIGN_KEY_CHECKS = 0");
   for (const { name } of tables) await prisma.$executeRawUnsafe(`TRUNCATE TABLE \`${name}\``);
   await prisma.$executeRawUnsafe("SET FOREIGN_KEY_CHECKS = 1");
-  station = await prisma.station.create({ data: { name: "Test Station" } });
-  const admin = await prisma.user.create({ data: { name: "Test Admin", email: "admin@test.local", activeRole: "Admin" } });
+  business = await prisma.business.create({ data: { name: "Test Business" } });
+  station = await prisma.station.create({ data: { name: "Test Station", businessId: business.id } });
+  const admin = await prisma.user.create({ data: { name: "Test Admin", email: "admin@test.local", activeRole: "Admin", businessId: business.id } });
   token = generateAccessToken({ sub: admin.id, version: 0 });
   server = app.listen(0);
   base = `http://127.0.0.1:${server.address().port}`;
@@ -333,7 +334,7 @@ test("weak manager passwords are refused", async () => {
 test("sessions end after the idle limit and the maximum length", async () => {
   const bcrypt = require("bcryptjs");
   await prisma.user.create({ data: { name: "Session Manager", email: "session@test.local", activeRole: "Manager",
-    homeLocation: station.id, password: await bcrypt.hash("Forecourt42x", 4) } });
+    homeLocation: station.id, businessId: business.id, password: await bcrypt.hash("Forecourt42x", 4) } });
   const fresh = await signIn("session@test.local", "Forecourt42x");
   assert.equal((await authPost("refresh", fresh)).status, 200);
 

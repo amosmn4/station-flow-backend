@@ -23,7 +23,7 @@ async function authenticate(req, res, next) {
     return res.status(401).json({ success: false, message: "Invalid token" });
   }
   const user = await prisma.user.findUnique({
-    where: { id: req.user.sub }, select: { id: true, status: true, passwordVersion: true, activeRole: true, homeLocation: true },
+    where: { id: req.user.sub }, select: { id: true, status: true, passwordVersion: true, activeRole: true, homeLocation: true, roleId: true, allStations: true, businessId: true },
   });
   if (user?.status !== "Active" || user.passwordVersion !== (req.user.version ?? 0)) {
     return res.status(401).json({ success: false, message: "Session has ended. Sign in again." });
