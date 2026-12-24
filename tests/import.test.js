@@ -112,6 +112,30 @@ test("clients with opening balances, fleet sales and payments import in order", 
   await refused("POST", `/fuel/imports/${clients.id}/undo`, undefined, /Payments have been recorded/);
 });
 
+test("pump readings become daily sales per fuel from the meter differences", async () => {
+  const reading = (d, nozzle, fuelType, e, c, m) => ({ sheet: "January", line: 1, day: jan(d), nozzle, fuelType,
+    electronicOpening: e[0], electronicClosing: e[1], cashOpening: c[0], cashClosing: c[1], manualOpening: m?.[0], manualClosing: m?.[1] });
+  const rows = [
+    reading(6, "P1-N1A", "Super Petrol", ["1,000.00", "1,100.00"], ["180000", "198000"], ["1000", "1100"]),
+    reading(6, "P1-N1B", "Super Petrol", ["500", "550"], ["90000", "99000"]),
+    reading(6, "P1-N2A", "Diesel", ["2000", "2200"], ["340000", "374000"]),
+    reading(6, "P1-N2A", "Diesel", ["2200", "2300"], ["374000", "391000"]),
+    reading(7, "P1-N2B", "Diesel", ["300", "250"], ["1", "2"]),
+  ];
+  const check = await ok("POST", "/fuel/import/check", { kind: "readings", rows });
+  assert.equal(check.ok, 3);
+  assert.match(check.problems[0].message, /twice/);
+  assert.match(check.problems[1].message, /below the opening/);
+  await ok("POST", "/fuel/import", { kind: "readings", fileName: "readings.xlsx", rows: rows.slice(0, 3) });
+  const { shifts } = await ok("GET", `/fuel/shifts?from=${jan(6)}&to=${jan(6)}`);
+  assert.equal(shifts.length, 1);
+  assert.equal(shifts[0].litres, 350_00);
+  assert.equal(shifts[0].amount, 27000_00 + 34000_00);
+  assert.equal(shifts[0].fuel.Petrol.litres, 150_00);
+  const again = await ok("POST", "/fuel/import/check", { kind: "readings", rows: rows.slice(2, 3) });
+  assert.match(again.problems[0].message, /already imported/);
+});
+
 test("deliveries import without touching tank stock, and live shifts set the cutoff", async () => {
   await ok("POST", "/fuel/import", { kind: "deliveries", fileName: "supply.xlsx", rows: [{ day: jan(3), reference: "dn-1", supplier: "savanna energy", fuelType: "Petrol", litres: "10000", costPerLitre: "160", paid: "no" }] });
   const setup = await ok("GET", "/fuel/setup");

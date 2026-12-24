@@ -1,6 +1,6 @@
 "use strict";
 
-const kinds = ["sales", "deliveries", "clients", "fleet", "payments"];
+const kinds = ["sales", "readings", "deliveries", "clients", "fleet", "payments"];
 const fuelNames = {
   petrol: "Petrol", pms: "Petrol", super: "Petrol", unleaded: "Petrol", premium: "Petrol",
   diesel: "Diesel", ago: "Diesel", gasoil: "Diesel",
@@ -36,7 +36,8 @@ function registerFuelImport(router, { prisma, stationWrite, requireCondition: en
   }
 
   function fuel(value, required = true) {
-    const name = fuelNames[key(value).replace(/[^a-z-]/g, "")];
+    const words = key(value).split(/[^a-z-]+/).filter(Boolean);
+    const name = fuelNames[words.join("")] ?? words.map(word => fuelNames[word]).find(Boolean);
     if (!required && blank(value)) return "";
     ensure(name, blank(value) ? "The fuel is missing." : `"${clean(value)}" is not a fuel this system knows. Use Petrol, Diesel or Kerosene.`);
     return name;
@@ -90,6 +91,28 @@ function registerFuelImport(router, { prisma, stationWrite, requireCondition: en
       ensure(!seen.has(id), `${fuelType || "Money"} for ${day}, ${label} appears twice in this file.`);
       seen.add(id);
       return { day, label, fuelType, litres: litresSold, amount: amount ?? 0, ...extra };
+    },
+    readings(row, ctx, seen) {
+      const day = date(row.day, ctx.cutoff);
+      const nozzle = clean(row.nozzle).toUpperCase();
+      ensure(nozzle, "The nozzle is missing.");
+      ensure(nozzle.length <= 40, "The nozzle name is longer than 40 characters.");
+      const fuelType = fuel(row.fuelType);
+      const pair = (open, close, label, read, required) => {
+        const start = read(open, `${label} opening`), end = read(close, `${label} closing`);
+        if (start == null && end == null && !required) return null;
+        ensure(start != null, `The ${label.toLowerCase()} opening reading is missing.`);
+        ensure(end != null, `The ${label.toLowerCase()} closing reading is missing.`);
+        ensure(end >= start, `The ${label.toLowerCase()} closing reading is below the opening reading.`);
+        return end - start;
+      };
+      const sold = pair(row.electronicOpening, row.electronicClosing, "Electronic", litres, true);
+      const amount = pair(row.cashOpening, row.cashClosing, "Cash", money, true);
+      const manual = pair(row.manualOpening, row.manualClosing, "Manual", litres, false);
+      ensure(!ctx.sales.has(`${day}|whole day|${fuelType}`), `${fuelType} sales for ${day} were already imported.`);
+      ensure(!seen.has(`${day}|${nozzle}`), `${nozzle} on ${day} appears twice in this file.`);
+      seen.add(`${day}|${nozzle}`);
+      return { day, nozzle, fuelType, litres: sold, amount, manual };
     },
     deliveries(row, ctx, seen) {
       const day = date(row.day, ctx.cutoff);
@@ -209,6 +232,18 @@ function registerFuelImport(router, { prisma, stationWrite, requireCondition: en
       if (kind === "sales") {
         await tx.importedSale.createMany({ data: rows.map(row => ({ stationId, batchId: batch.id, day: row.day, label: row.label, fuelType: row.fuelType,
           litres: row.litres / 100, amount: row.amount, cash: row.cash, mpesa: row.mpesa, bank: row.bank, credit: row.credit, expenses: row.expenses })) });
+      }
+      if (kind === "readings") {
+        const days = new Map();
+        for (const row of rows) {
+          const id = `${row.day}|${row.fuelType}`;
+          const total = days.get(id) ?? { day: row.day, fuelType: row.fuelType, litres: 0, amount: 0 };
+          total.litres += row.litres;
+          total.amount += row.amount;
+          days.set(id, total);
+        }
+        await tx.importedSale.createMany({ data: [...days.values()].map(row => ({ stationId, batchId: batch.id, day: row.day, label: "Whole day", fuelType: row.fuelType,
+          litres: row.litres / 100, amount: row.amount, cash: 0, mpesa: 0, bank: 0, credit: 0, expenses: 0 })) });
       }
       if (kind === "deliveries") {
         await tx.fuelPurchase.createMany({ data: rows.map(row => ({ stationId, importBatchId: batch.id, supplierId: row.supplierId, tankId: row.tankId,
