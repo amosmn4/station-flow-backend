@@ -15,7 +15,7 @@ const full = Object.fromEntries(areas.map(area => [area.key, "manage"]));
 
 const builtIn = [
   { key: "manager", name: "Station manager", description: "Runs one station day to day.",
-    permissions: { shifts: "manage", setup: "manage", finance: "edit", staff: "manage", reports: "view", users: "none" } },
+    permissions: { shifts: "manage", setup: "manage", finance: "edit", staff: "manage", reports: "view", users: "manage" } },
   { key: "supervisor", name: "Supervisor", description: "Opens and closes shifts on the forecourt.",
     permissions: { shifts: "edit", setup: "view", finance: "none", staff: "view", reports: "view", users: "none" } },
   { key: "finance", name: "Finance", description: "Fleet accounts, payments, purchases and suppliers.",
@@ -95,6 +95,22 @@ function registerAccess(router, { prisma, requireCondition: ensure, text, send, 
   }
 
   const ownerOnly = req => ensure(req.admin && req.business, "Only the business owner can manage users and roles.", 403);
+  const within = (permissions, own) => areas.every(area => rank(clean(permissions)[area.key]) <= rank(own[area.key]));
+  async function teamScope(req) {
+    ensure(req.business, "Only people in a business can manage users.", 403);
+    if (req.admin) return { owner: true, stationIds: null, own: full };
+    req.access ??= await accessFor(req.operator);
+    ensure(rank(req.access.permissions.users) >= rank("manage"), `Your role (${req.access.role.name}) cannot manage users.`, 403);
+    const stations = await prisma.station.findMany({ where: req.stationScope, select: { id: true } });
+    return { owner: false, stationIds: stations.map(station => station.id), own: req.access.permissions };
+  }
+  async function reachable(req, scope, target) {
+    if (scope.owner) return;
+    ensure(target.id !== req.operator.id, "Ask the business owner to change your own account.", 403);
+    ensure(!target.allStations && scope.stationIds.includes(target.homeLocation), "This person works at a station you do not manage.", 403);
+    const role = target.roleId ? await prisma.accessRole.findUnique({ where: { id: target.roleId } }) : await managerRole(req.business.id);
+    ensure(!role || within(role.permissions, scope.own), "This person has more rights than you. Ask the business owner.", 403);
+  }
   const optional = (value, label, max = 190) => typeof value === "string" && value.trim() ? text(value, label, max) : null;
 
   router.get("/access", async (req, res) => {
@@ -121,32 +137,38 @@ function registerAccess(router, { prisma, requireCondition: ensure, text, send, 
   });
 
   router.get("/team", async (req, res) => {
-    ownerOnly(req);
+    const scope = await teamScope(req);
     const businessId = req.business.id;
     await seedRoles(businessId);
     const manager = await managerRole(businessId);
-    const [users, roles, stations] = await Promise.all([
-      prisma.user.findMany({ where: { businessId, status: { not: "Inactive" } }, orderBy: [{ activeRole: "asc" }, { name: "asc" }],
-        select: { id: true, name: true, email: true, status: true, activeRole: true, roleId: true, homeLocation: true, allStations: true, lastLogin: true } }),
+    const fields = { id: true, name: true, email: true, status: true, activeRole: true, roleId: true, homeLocation: true, allStations: true, lastLogin: true };
+    const mine = scope.owner ? {} : { activeRole: "Manager", allStations: false, homeLocation: { in: scope.stationIds }, id: { not: req.operator.id } };
+    const [users, roles, stations, inactive] = await Promise.all([
+      prisma.user.findMany({ where: { businessId, status: { not: "Inactive" }, ...mine }, orderBy: [{ activeRole: "asc" }, { name: "asc" }], select: fields }),
       prisma.accessRole.findMany({ where: { businessId, archivedAt: null }, orderBy: { createdAt: "asc" }, include: { _count: { select: { users: true } } } }),
-      prisma.station.findMany({ where: { businessId, archivedAt: null }, select: { id: true, name: true }, orderBy: { name: "asc" } }),
+      prisma.station.findMany({ where: { businessId, archivedAt: null, ...(scope.owner ? {} : { id: { in: scope.stationIds } }) }, select: { id: true, name: true }, orderBy: { name: "asc" } }),
+      prisma.user.findMany({ where: { businessId, status: "Inactive", activeRole: "Manager", ...mine }, orderBy: { name: "asc" }, select: fields }),
     ]);
-    const inactive = await prisma.user.findMany({ where: { businessId, status: "Inactive", activeRole: "Manager" }, orderBy: { name: "asc" },
-      select: { id: true, name: true, email: true, status: true, activeRole: true, roleId: true, homeLocation: true, allStations: true, lastLogin: true } });
-    send(res, { users: [...users, ...inactive].map(user => ({ ...user, roleId: user.activeRole === "Admin" ? "owner" : user.roleId ?? manager.id })),
-      roles: roles.map(({ _count, ...role }) => ({ ...role, permissions: clean(role.permissions), users: _count.users, builtIn: !!role.key })), stations, areas, levels });
+    const visible = [...users, ...inactive].map(user => ({ ...user, roleId: user.activeRole === "Admin" ? "owner" : user.roleId ?? manager.id }));
+    const rights = new Map(roles.map(role => [role.id, role.permissions]));
+    send(res, { owner: scope.owner, users: scope.owner ? visible : visible.filter(user => within(rights.get(user.roleId), scope.own)),
+      roles: roles.map(({ _count, ...role }) => ({ ...role, permissions: clean(role.permissions), users: _count.users, builtIn: !!role.key, assignable: within(role.permissions, scope.own) })),
+      stations, areas, levels });
   });
 
-  async function placement(req) {
+  async function placement(req, scope) {
     const body = req.body, businessId = req.business.id;
     await seedRoles(businessId);
     const role = await prisma.accessRole.findFirst({ where: { id: String(body.roleId ?? ""), businessId, archivedAt: null } });
     ensure(role, "Choose a role.", 404);
+    ensure(within(role.permissions, scope.own), `You can only give roles with no more rights than your own. ${role.name} has more.`, 403);
     const allStations = body.stationId === "all";
+    ensure(scope.owner || !allStations, "Only the business owner can give access to all stations.", 403);
     let homeLocation = null;
     if (!allStations) {
       const station = await prisma.station.findFirst({ where: { id: String(body.stationId ?? ""), businessId, archivedAt: null } });
       ensure(station, "Choose the station this person works at, or all stations.", 404);
+      ensure(scope.owner || scope.stationIds.includes(station.id), "You can only add people to the station you manage.", 403);
       homeLocation = station.id;
     }
     return { roleId: role.id, allStations, homeLocation };
@@ -159,12 +181,12 @@ function registerAccess(router, { prisma, requireCondition: ensure, text, send, 
   }
 
   router.post("/team/users", async (req, res) => {
-    ownerOnly(req);
+    const scope = await teamScope(req);
     const name = text(req.body.name, "Full name");
     const email = text(req.body.email, "Email", 190).toLowerCase();
     ensure(/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email), "Enter a valid email address.");
     ensure(!await prisma.user.findUnique({ where: { email } }), "Someone already signs in with this email.", 409);
-    const place = await placement(req);
+    const place = await placement(req, scope);
     const password = await hashed(req.body.password, email);
     const user = await prisma.user.create({ data: { name, email, password, activeRole: "Manager", businessId: req.business.id, ...place }, select: { id: true, name: true, email: true } });
     await prisma.auditLog.create({ data: { userId: req.operator.id, action: "access.user.create", subject: user.id, detail: `${name} added with role ${place.roleId}.` } });
@@ -172,11 +194,12 @@ function registerAccess(router, { prisma, requireCondition: ensure, text, send, 
   });
 
   router.post("/team/users/:userId", async (req, res) => {
-    ownerOnly(req);
+    const scope = await teamScope(req);
     const target = await prisma.user.findFirst({ where: { id: req.params.userId, businessId: req.business.id, activeRole: "Manager" } });
     ensure(target, "User not found.", 404);
+    await reachable(req, scope, target);
     const status = req.body.status === "Inactive" ? "Inactive" : "Active";
-    const data = { name: text(req.body.name, "Full name"), ...await placement(req), status };
+    const data = { name: text(req.body.name, "Full name"), ...await placement(req, scope), status };
     if (status === "Inactive" && target.status !== "Inactive") data.passwordVersion = { increment: 1 };
     if (status === "Active" && target.status === "Inactive") data.passwordVersion = { increment: 1 };
     const user = await prisma.user.update({ where: { id: target.id }, data, select: { id: true, name: true, status: true } });
@@ -186,14 +209,15 @@ function registerAccess(router, { prisma, requireCondition: ensure, text, send, 
   });
 
   router.post("/team/users/:userId/password", async (req, res) => {
-    ownerOnly(req);
+    const scope = await teamScope(req);
     const target = await prisma.user.findFirst({ where: { id: req.params.userId, businessId: req.business.id, activeRole: "Manager", status: { not: "Inactive" } } });
     ensure(target, "User not found.", 404);
+    await reachable(req, scope, target);
     const password = await hashed(req.body.password, target.email);
     await prisma.user.update({ where: { id: target.id }, data: { password, passwordVersion: { increment: 1 }, status: "Active",
       inviteToken: null, inviteTokenExpiry: null, pinHash: null, loginAttempts: 0, lockedUntil: null } });
     await prisma.refreshToken.updateMany({ where: { userId: target.id }, data: { revoked: true } });
-    await prisma.auditLog.create({ data: { userId: req.operator.id, action: "access.user.password", subject: target.id, detail: "Owner reset the password." } });
+    await prisma.auditLog.create({ data: { userId: req.operator.id, action: "access.user.password", subject: target.id, detail: `Password reset by ${req.operator.name}.` } });
     send(res, { emailStatus: await sendNotice(target, true) });
   });
 

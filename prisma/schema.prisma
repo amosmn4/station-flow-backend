@@ -3,6 +3,10 @@ generator client {
   engineType = "library"
 }
 
+generator systemAdmin {
+  provider = "node scripts/prisma-system-admin.js"
+}
+
 datasource db {
   provider = "mysql"
   url      = env("DATABASE_URL")

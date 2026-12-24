@@ -84,10 +84,31 @@ test("owner sets up the business, roles and users", async () => {
   assert.equal(custom.permissions.shifts, "none");
   await ok("owner", "POST", "/team/users", { name: "Sam Supervisor", email: "sam@test.local", roleId: roles.supervisor, stationId: north.id, password: "Forecourt2026x" });
   await ok("owner", "POST", "/team/users", { name: "Fiona Finance", email: "fiona@test.local", roleId: roles.finance, stationId: "all", password: "Accounts2026x" });
-  await denied("old", "GET", "/team");
   await denied("old", "POST", "/team/roles", { name: "Sneaky", permissions: {} });
   tokens.sam = await signIn("sam@test.local");
   tokens.fiona = await signIn("fiona@test.local");
+});
+
+test("a branch manager manages people at their own station only", async () => {
+  const team = await ok("old", "GET", "/team");
+  assert.equal(team.owner, false);
+  assert.deepEqual(team.users.map(user => user.email), ["sam@test.local"]);
+  assert.deepEqual(team.stations.map(station => station.name), ["North"]);
+  assert.equal(team.roles.find(role => role.id === roles.supervisor).assignable, true);
+  assert.equal(team.roles.find(role => role.id === roles.finance).assignable, false);
+  const nia = { name: "Nia Night", email: "nia@test.local", roleId: roles.supervisor, stationId: north.id, password: "Nightshift2026x" };
+  await ok("old", "POST", "/team/users", nia);
+  await denied("old", "POST", "/team/users", { ...nia, email: "nia2@test.local", stationId: south.id });
+  await denied("old", "POST", "/team/users", { ...nia, email: "nia3@test.local", stationId: "all" });
+  await denied("old", "POST", "/team/users", { ...nia, email: "nia4@test.local", roleId: roles.finance });
+  const added = await prisma.user.findUnique({ where: { email: "nia@test.local" } });
+  await ok("old", "POST", `/team/users/${added.id}/password`, { password: "Nightshift2026y" });
+  const fiona = await prisma.user.findUnique({ where: { email: "fiona@test.local" } });
+  await denied("old", "POST", `/team/users/${fiona.id}`, { name: "Fiona", roleId: roles.supervisor, stationId: north.id });
+  const self = await prisma.user.findUnique({ where: { email: "old@test.local" } });
+  await denied("old", "POST", `/team/users/${self.id}`, { name: "Me", roleId: roles.manager, stationId: north.id });
+  await denied("old", "POST", "/business", { name: "Taken over" });
+  await denied("sam", "GET", "/team");
 });
 
 test("each role only reaches its modules", async () => {
